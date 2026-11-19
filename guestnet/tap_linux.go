@@ -14,6 +14,8 @@ import (
 	"github.com/tailscale/netlink"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // virtioNetHdrLen is the size of struct virtio_net_hdr (without the
@@ -26,6 +28,10 @@ const virtioNetHdrLen = 10
 // over [csum_start, end) and stored at csum_start+csum_offset.
 const virtioNetHdrFNeedsCsum = 1
 
+// virtioNetHdrGSOTCPv4 is VIRTIO_NET_HDR_GSO_TCPV4: segment the frame into
+// TCP segments of gso_size payload bytes. VIRTIO_NET_HDR_GSO_NONE is 0.
+const virtioNetHdrGSOTCPv4 = 1
+
 // TAPLink is a [FrameLink] over the host side of a Linux TAP device whose
 // other side belongs to a VMM that opens the TAP by name, such as Firecracker,
 // which has no other network backend. The TAP is a pure L2 pipe: it has no
@@ -37,10 +43,21 @@ const virtioNetHdrFNeedsCsum = 1
 // guest frames can arrive with a partial checksum or as one large TCP
 // segment. The socket uses PACKET_VNET_HDR to learn which; TAPLink completes
 // partial checksums itself and passes large segments through whole.
+//
+// In the other direction, TAPLink gives large TCP segments from gVisor to the
+// TAP with the metadata to segment them and to complete their checksums. If
+// the guest accepts TSO, the VMM gives it the large segment. If not, the host
+// kernel segments the frame and completes the checksum before the VMM reads
+// it.
 type TAPLink struct {
 	f  *os.File
 	rc syscall.RawConn
 }
+
+var (
+	_ FrameLink = (*TAPLink)(nil) // TAPLink implements [FrameLink]
+	_ gsoLink   = (*TAPLink)(nil) // TAPLink implements [gsoLink]
+)
 
 // NewTAPLink opens a TAPLink on the existing interface ifname. The TAP should
 // be up. It needs CAP_NET_RAW and CAP_NET_ADMIN.
@@ -208,7 +225,11 @@ func completeChecksum(b []byte, off int) {
 
 // WriteFrame implements FrameLink.
 func (tl *TAPLink) WriteFrame(frame []byte) error {
-	var hdr [virtioNetHdrLen]byte // zero: no offloads
+	return tl.write([virtioNetHdrLen]byte{}, frame) // zero header: no offloads
+}
+
+// write writes hdr and frame as one packet.
+func (tl *TAPLink) write(hdr [virtioNetHdrLen]byte, frame []byte) error {
 	iov := [][]byte{hdr[:], frame}
 	var werr error
 	err := tl.rc.Write(func(fd uintptr) bool {
@@ -224,6 +245,53 @@ func (tl *TAPLink) WriteFrame(frame []byte) error {
 		err = werr
 	}
 	return err
+}
+
+// writeGSOFrame implements [gsoLink].
+func (tl *TAPLink) writeGSOFrame(frame []byte, gso stack.GSO) error {
+	hdr, err := vnetHdrForGSO(frame, gso)
+	if err != nil {
+		return err
+	}
+	return tl.write(hdr, frame)
+}
+
+// vnetHdrForGSO returns the virtio_net_hdr for an Ethernet frame from gVisor
+// with GSO metadata gso.
+func vnetHdrForGSO(frame []byte, gso stack.GSO) ([virtioNetHdrLen]byte, error) {
+	var hdr [virtioNetHdrLen]byte
+	switch gso.Type {
+	case stack.GSONone:
+		// The checksum is complete.
+		return hdr, nil
+	case stack.GSOTCPv4:
+	default:
+		return hdr, fmt.Errorf("guestnet: unsupported GSO type %v", gso.Type)
+	}
+	l4 := header.EthernetMinimumSize + int(gso.L3HdrLen)
+	if len(frame) < l4+header.TCPMinimumSize {
+		return hdr, fmt.Errorf("guestnet: GSO frame of %d bytes is too short", len(frame))
+	}
+	tcpHdrLen := int(header.TCP(frame[l4:]).DataOffset())
+	if tcpHdrLen < header.TCPMinimumSize || l4+tcpHdrLen > len(frame) {
+		return hdr, fmt.Errorf("guestnet: GSO frame has bad TCP header length %d", tcpHdrLen)
+	}
+	if gso.NeedsCsum {
+		// gVisor sets NeedsCsum for every segment with host GSO, also for
+		// segments that are not segmented (SYN-ACK, ACK, small data).
+		hdr[0] = virtioNetHdrFNeedsCsum
+		binary.LittleEndian.PutUint16(hdr[6:8], uint16(l4))              // csum_start
+		binary.LittleEndian.PutUint16(hdr[8:10], uint16(gso.CsumOffset)) // csum_offset
+	}
+	// Segment only when the payload is larger than one segment. gVisor can
+	// send a GSO type with MSS 0 before the handshake completes (see
+	// tailscale/corp#47917); such a segment is never segmented.
+	if payload := len(frame) - l4 - tcpHdrLen; gso.MSS != 0 && payload > int(gso.MSS) {
+		hdr[1] = virtioNetHdrGSOTCPv4
+		binary.LittleEndian.PutUint16(hdr[2:4], uint16(l4+tcpHdrLen)) // hdr_len
+		binary.LittleEndian.PutUint16(hdr[4:6], gso.MSS)              // gso_size
+	}
+	return hdr, nil
 }
 
 // Close implements FrameLink.
