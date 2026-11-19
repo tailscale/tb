@@ -263,7 +263,15 @@ func New(cfg Config) (*Net, error) {
 	// The channel endpoint carries whole Ethernet frames; the ethernet wrapper
 	// adds and strips link headers so gVisor handles ARP for us.
 	n.linkEP = channel.New(4096, cfg.MTU, tcpip.LinkAddress(cfg.GatewayMAC))
-	if err := s.CreateNIC(nicID, ethernet.New(n.linkEP)); err != nil {
+	nicEP := stack.LinkEndpoint(n.linkEP)
+
+	// Enable GSO if the link supports it.
+	if _, ok := cfg.Link.(gsoLink); ok {
+		n.linkEP.SupportedGSOKind = stack.HostGSOSupported
+		nicEP = gsoEndpoint{n.linkEP} // raise gVisor's GSO limit from 32 KiB to 64 KiB
+	}
+
+	if err := s.CreateNIC(nicID, ethernet.New(nicEP)); err != nil {
 		cancel()
 		return nil, fmt.Errorf("guestnet: CreateNIC: %v", err)
 	}
@@ -462,7 +470,13 @@ func (n *Net) pumpToGuest() {
 			return
 		}
 		v := pkt.ToView()
-		err := n.cfg.Link.WriteFrame(v.AsSlice())
+		var err error
+		switch link := n.cfg.Link.(type) {
+		case gsoLink:
+			err = link.writeGSOFrame(v.AsSlice(), pkt.GSOOptions)
+		default:
+			err = link.WriteFrame(v.AsSlice())
+		}
 		v.Release()
 		pkt.DecRef()
 		if err != nil && n.ctx.Err() == nil {
