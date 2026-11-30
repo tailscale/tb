@@ -24,7 +24,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
-	gvisor.dev/gvisor v0.0.0-20261117040555-0303b2605d5e
+	gvisor.dev/gvisor v0.0.0-20261129202619-2c60c87d5cf0
 	modernc.org/sqlite v1.51.0
 	tailscale.com v1.105.0-pre.0.20261120143238-5c7e705edf6a
 )
