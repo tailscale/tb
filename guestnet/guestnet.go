@@ -267,6 +267,13 @@ func New(cfg Config) (*Net, error) {
 		cancel()
 		return nil, fmt.Errorf("guestnet: CreateNIC: %v", err)
 	}
+	// We know the guest's address and MAC, so never ARP for it. Otherwise
+	// the first DialGuest, sent before the guest's NIC is up, loses its ARP
+	// request, and gVisor doesn't retry for a second.
+	if err := s.AddStaticNeighbor(nicID, ipv4.ProtocolNumber, tcpip.AddrFrom4(cfg.GuestIP.As4()), tcpip.LinkAddress(cfg.GuestMAC)); err != nil {
+		cancel()
+		return nil, fmt.Errorf("guestnet: AddStaticNeighbor: %v", err)
+	}
 	// Accept packets for any destination so the forwarders see every flow,
 	// and allow replies from any source address.
 	if err := s.SetPromiscuousMode(nicID, true); err != nil {
