@@ -684,11 +684,73 @@ func (s *Server) serveNBD(snap *Snapshot, nc net.Conn) error {
 	}
 }
 
+// maxInflightReads is how many NBD read requests on one connection are
+// served concurrently. QEMU's NBD client sends up to 16 requests at a time,
+// and the Linux kernel's sends more, so a slow base image (one on a network
+// file system, say) would otherwise serialize a guest's parallel reads.
+const maxInflightReads = 32
+
+// readBufs holds *[]byte buffers for serving NBD reads, so that reads,
+// now served concurrently, don't each allocate a new buffer.
+var readBufs sync.Pool
+
+// getReadBuf returns a buffer of length n, from readBufs if it has one big
+// enough. Return it with putReadBuf.
+func getReadBuf(n int) *[]byte {
+	if p, ok := readBufs.Get().(*[]byte); ok && cap(*p) >= n {
+		*p = (*p)[:n]
+		return p
+	}
+	b := make([]byte, n)
+	return &b
+}
+
+func putReadBuf(p *[]byte) { readBufs.Put(p) }
+
 // serveTransmission handles the NBD transmission phase.
+//
+// Reads are served concurrently, up to maxInflightReads at a time, and their
+// replies may go out of order, which NBD allows since each reply carries its
+// request's handle. Writes, flushes and trims wait for all reads in flight
+// to finish first, so each request sees the effects of every request before
+// it, as when requests were served one at a time.
 func (s *Server) serveTransmission(snap *Snapshot, r io.Reader, bw *bufio.Writer) error {
-	var buf []byte
+	var (
+		wmu      sync.Mutex // guards bw and werr
+		werr     error      // first reply write error
+		inflight sync.WaitGroup
+		sem      = make(chan struct{}, maxInflightReads)
+		buf      []byte // for writes, which are served synchronously
+	)
+	defer inflight.Wait()
+
+	// reply sends a reply and flushes it, under wmu.
+	reply := func(handle uint64, errCode uint32, data []byte) error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		if werr != nil {
+			return werr
+		}
+		if err := s.sendReply(bw, handle, errCode, data); err != nil {
+			werr = err
+			return err
+		}
+		if err := bw.Flush(); err != nil {
+			werr = err
+			return err
+		}
+		return nil
+	}
+	replyErr := func() error {
+		wmu.Lock()
+		defer wmu.Unlock()
+		return werr
+	}
 
 	for {
+		if err := replyErr(); err != nil {
+			return err
+		}
 		var req nbdRequest
 		if err := binary.Read(r, binary.BigEndian, &req); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
@@ -704,30 +766,31 @@ func (s *Server) serveTransmission(snap *Snapshot, r io.Reader, bw *bufio.Writer
 			return fmt.Errorf("request length %d exceeds NBD max payload %d", req.Length, nbdMaxPayload)
 		}
 
-		switch req.Type {
-		case nbdCmdRead:
+		if req.Type == nbdCmdRead {
 			s.ops.Add("read", 1)
 			s.readSizeHist.Observe(float64(req.Length))
-			buf = slices.Grow(buf[:0], int(req.Length))[:req.Length]
-			t0 := time.Now()
-			_, err := snap.ReadAt(buf, int64(req.Offset))
-			s.readLatencyHist.Observe(time.Since(t0).Seconds())
-			if err != nil {
-				if werr := s.sendReply(bw, req.Handle, nbdEIO, nil); werr != nil {
-					return werr
+			sem <- struct{}{}
+			inflight.Go(func() {
+				defer func() { <-sem }()
+				bp := getReadBuf(int(req.Length))
+				defer putReadBuf(bp) // after reply, which is done with it once it returns
+				rbuf := *bp
+				t0 := time.Now()
+				_, err := snap.ReadAt(rbuf, int64(req.Offset))
+				s.readLatencyHist.Observe(time.Since(t0).Seconds())
+				if err != nil {
+					reply(req.Handle, nbdEIO, nil)
+					return
 				}
-				if werr := bw.Flush(); werr != nil {
-					return werr
-				}
-				continue
-			}
-			if err := s.sendReply(bw, req.Handle, 0, buf); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
-				return err
-			}
+				reply(req.Handle, 0, rbuf)
+			})
+			continue
+		}
 
+		// Everything else is ordered after the reads before it.
+		inflight.Wait()
+
+		switch req.Type {
 		case nbdCmdWrite:
 			s.ops.Add("write", 1)
 			s.writeSizeHist.Observe(float64(req.Length))
@@ -739,18 +802,12 @@ func (s *Server) serveTransmission(snap *Snapshot, r io.Reader, bw *bufio.Writer
 			_, err := snap.WriteAt(buf, int64(req.Offset))
 			s.writeLatencyHist.Observe(time.Since(t0).Seconds())
 			if err != nil {
-				if werr := s.sendReply(bw, req.Handle, nbdEIO, nil); werr != nil {
-					return werr
-				}
-				if werr := bw.Flush(); werr != nil {
-					return werr
+				if err := reply(req.Handle, nbdEIO, nil); err != nil {
+					return err
 				}
 				continue
 			}
-			if err := s.sendReply(bw, req.Handle, 0, nil); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
+			if err := reply(req.Handle, 0, nil); err != nil {
 				return err
 			}
 
@@ -762,36 +819,22 @@ func (s *Server) serveTransmission(snap *Snapshot, r io.Reader, bw *bufio.Writer
 			s.ops.Add("flush", 1)
 			// No-op: dirty data is ephemeral and lost on disconnect,
 			// so there's no point in syncing to disk for guest VM performance.
-			if err := s.sendReply(bw, req.Handle, 0, nil); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
+			if err := reply(req.Handle, 0, nil); err != nil {
 				return err
 			}
 
 		case nbdCmdTrim:
 			s.ops.Add("trim", 1)
+			errCode := uint32(0)
 			if err := snap.handleTrim(req.Offset, uint64(req.Length)); err != nil {
-				if werr := s.sendReply(bw, req.Handle, nbdEIO, nil); werr != nil {
-					return werr
-				}
-				if werr := bw.Flush(); werr != nil {
-					return werr
-				}
-				continue
+				errCode = nbdEIO
 			}
-			if err := s.sendReply(bw, req.Handle, 0, nil); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
+			if err := reply(req.Handle, errCode, nil); err != nil {
 				return err
 			}
 
 		default:
-			if err := s.sendReply(bw, req.Handle, nbdEINVAL, nil); err != nil {
-				return err
-			}
-			if err := bw.Flush(); err != nil {
+			if err := reply(req.Handle, nbdEINVAL, nil); err != nil {
 				return err
 			}
 		}

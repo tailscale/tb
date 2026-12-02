@@ -43,13 +43,13 @@ func TestLatencyBuckets(t *testing.T) {
 
 // testNBDClient is a pure Go NBD client for testing.
 type testNBDClient struct {
-	t          *testing.T
+	t          testing.TB
 	conn       net.Conn
 	exportSize uint64
 	nextHandle uint64
 }
 
-func newTestClient(t *testing.T, addr string) *testNBDClient {
+func newTestClient(t testing.TB, addr string) *testNBDClient {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
