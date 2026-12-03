@@ -11,7 +11,9 @@
 // or memory. [BaseImage.BaseImageKey] enables equivalence-keyed caching of
 // idle baseImageStates so that reconnecting clients reuse the page hash table.
 // The [FileSource] helper provides the common file-based workflow, with
-// automatic qcow2 detection by file extension.
+// automatic qcow2 detection by magic number and support for qcow2
+// backing files. [FSSource] does the same for images in an [io/fs.FS],
+// such as one reading from object storage.
 //
 // Pages are content-addressed by their SHA-256 hash and de-duplicated in a
 // global LRU cache shared across all snapshots.
