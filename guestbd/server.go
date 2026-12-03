@@ -8,13 +8,10 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/bradfitz/qcow2"
 	"tailscale.com/metrics"
 	"tailscale.com/util/set"
 )
@@ -57,58 +54,6 @@ func (p *plainBaseImage) BaseImageKey() any                       { return nil }
 type fileIdentityKey struct {
 	dev uint64
 	ino uint64
-}
-
-// fileSizeReaderAt wraps an *os.File as a BaseImage.
-type fileSizeReaderAt struct {
-	f    *os.File
-	size int64
-	key  any // from fileIdentity
-}
-
-func (r *fileSizeReaderAt) ReadAt(p []byte, off int64) (int, error) { return r.f.ReadAt(p, off) }
-func (r *fileSizeReaderAt) Size() int64                             { return r.size }
-func (r *fileSizeReaderAt) Close() error                            { return r.f.Close() }
-func (r *fileSizeReaderAt) BaseImageKey() any                       { return r.key }
-
-// qcow2SizeReaderAt wraps a *qcow2.Image as a BaseImage, holding the
-// underlying *os.File so it can be closed.
-type qcow2SizeReaderAt struct {
-	img *qcow2.Image
-	f   *os.File
-	key any // from fileIdentity
-}
-
-func (r *qcow2SizeReaderAt) ReadAt(p []byte, off int64) (int, error) { return r.img.ReadAt(p, off) }
-func (r *qcow2SizeReaderAt) Size() int64                             { return r.img.Size() }
-func (r *qcow2SizeReaderAt) Close() error                            { return r.f.Close() }
-func (r *qcow2SizeReaderAt) BaseImageKey() any                       { return r.key }
-
-// FileSource returns a BaseImageSource that opens the file at path.
-// Files ending in ".qcow2" are opened as qcow2 images; all others are
-// treated as raw disk images.
-func FileSource(path string) BaseImageSource {
-	return func() (BaseImage, error) {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		fi, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		key := fileIdentity(f, fi)
-		if strings.HasSuffix(path, ".qcow2") {
-			img, err := qcow2.Open(f)
-			if err != nil {
-				f.Close()
-				return nil, fmt.Errorf("opening qcow2 image: %w", err)
-			}
-			return &qcow2SizeReaderAt{img, f, key}, nil
-		}
-		return &fileSizeReaderAt{f, fi.Size(), key}, nil
-	}
 }
 
 // ServerOption configures optional Server parameters.
