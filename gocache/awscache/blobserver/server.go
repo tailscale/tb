@@ -36,6 +36,11 @@
 //
 // The server evicts the least recently used blobs to stay below its size
 // limit.
+//
+// A Server can also cache other objects, such as pages of files in other S3
+// buckets, with [Server.Fetch], which gets an object on a miss before it
+// returns, rather than in the background. Its objects share the size limit
+// and the least-recently-used eviction with the blobs.
 package blobserver
 
 import (
@@ -128,6 +133,10 @@ var (
 	errBlobTooLarge  = errors.New("blob is larger than the cache")
 )
 
+// objDir is the directory under the Server's dir of the objects of
+// [Server.Fetch]. It can't be the first two hex digits of a blob's SHA.
+const objDir = "obj"
+
 // Option is an optional setting for [New].
 type Option func(*options)
 
@@ -201,22 +210,29 @@ type Server struct {
 
 	mu       sync.Mutex
 	ll       *list.List
-	ents     map[string]*list.Element
-	filling  map[string]*fill // blobs with a fill in progress
-	queue    *list.List       // SHAs of blobs that wait for a fill, oldest at the front
-	queued   map[string]bool  // SHAs in queue
+	ents     map[string]*list.Element // by fileKey
+	filling  map[string]*fill         // blobs with a fill in progress
+	fetching map[string]*fill         // objects with a Fetch in progress, by fileKey
+	queue    *list.List               // SHAs of blobs that wait for a fill, oldest at the front
+	queued   map[string]bool          // SHAs in queue
 	usage    int64
 	reserved int64
 }
 
-// fill is a fill in progress.
+// fill is a fill in progress, of a blob or of an object of [Server.Fetch].
 type fill struct {
 	size int64         // size of the blob after the fill reserves space for it; -1 before
 	done chan struct{} // closed when the fill ends
+	err  error         // for a Fetch, the fill's error; set before done is closed
 }
 
+// blobFile is a file in the cache, of a blob or of an object of
+// [Server.Fetch].
 type blobFile struct {
-	sha  string
+	// key, a "fileKey" where other code refers to one, names the file: the
+	// SHA of a blob, or objDir, a slash, and the name of an object.
+	key string
+
 	size int64
 	used time.Time // last GET or fill
 }
@@ -245,6 +261,7 @@ func New(ctx context.Context, bucket, dir string, maxBytes int64, opts ...Option
 		ll:        list.New(),
 		ents:      make(map[string]*list.Element),
 		filling:   make(map[string]*fill),
+		fetching:  make(map[string]*fill),
 		queue:     list.New(),
 		queued:    make(map[string]bool),
 	}
@@ -283,13 +300,13 @@ func (s *Server) load() {
 			os.Remove(path)
 			return nil
 		}
-		sha, ok := strings.CutSuffix(name, ".lz4")
-		if !ok || !validSHA256Hex(sha) || path != s.path(sha) {
+		key, ok := s.fileKeyOfPath(path)
+		if !ok {
 			return nil
 		}
 		if fi, err := d.Info(); err == nil {
 			blobs = append(blobs, &blobFile{
-				sha:  sha,
+				key:  key,
 				size: fi.Size(),
 				used: fi.ModTime(),
 			})
@@ -299,30 +316,58 @@ func (s *Server) load() {
 	slices.SortFunc(blobs, func(a, b *blobFile) int { return a.used.Compare(b.used) })
 	s.mu.Lock()
 	for _, bf := range blobs {
-		s.ents[bf.sha] = s.ll.PushFront(bf)
+		s.ents[bf.key] = s.ll.PushFront(bf)
 		s.usage += bf.size
 	}
 	s.mu.Unlock()
 	s.evict()
 }
 
-func (s *Server) path(sha string) string {
-	return filepath.Join(s.dir, sha[:2], sha+".lz4")
+// path returns the path of the file of key, a fileKey.
+func (s *Server) path(key string) string {
+	if name, ok := strings.CutPrefix(key, objDir+"/"); ok {
+		return filepath.Join(s.dir, objDir, filepath.FromSlash(name))
+	}
+	return filepath.Join(s.dir, key[:2], key+".lz4")
 }
 
-// touch records a GET of the blob sha, whose file has the modification time
-// mtime.
-func (s *Server) touch(sha string, mtime time.Time) {
+// fileKeyOfPath returns the fileKey of the file at path, and whether it is a
+// blob or object of the cache.
+func (s *Server) fileKeyOfPath(path string) (key string, ok bool) {
+	rel, err := filepath.Rel(s.dir, path)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	if name, ok := strings.CutPrefix(rel, objDir+"/"); ok {
+		return rel, validObjectName(name)
+	}
+	sha, ok := strings.CutSuffix(filepath.Base(rel), ".lz4")
+	if !ok || !validSHA256Hex(sha) || path != s.path(sha) {
+		return "", false
+	}
+	return sha, true
+}
+
+// validObjectName reports whether name is a valid name of an object of
+// [Server.Fetch].
+func validObjectName(name string) bool {
+	return name != "." && fs.ValidPath(name) && !strings.HasSuffix(name, ".tmp")
+}
+
+// touch records a read of key, a fileKey, whose file has the modification
+// time mtime.
+func (s *Server) touch(key string, mtime time.Time) {
 	now := time.Now()
 	s.mu.Lock()
-	if e, ok := s.ents[sha]; ok {
+	if e, ok := s.ents[key]; ok {
 		s.ll.MoveToFront(e)
 		e.Value.(*blobFile).used = now
 	}
 	s.mu.Unlock()
 	if now.Sub(mtime) > relatime {
 		// Best-effort only; an error only affects eviction order on restart.
-		os.Chtimes(s.path(sha), now, now)
+		os.Chtimes(s.path(key), now, now)
 	}
 }
 
@@ -362,22 +407,33 @@ func (s *Server) beginFill(sha string) (*fill, error) {
 // its file isn't on disk, canFillLocked removes the blob from the list.
 // s.mu must be held.
 func (s *Server) canFillLocked(sha string) error {
-	if e, ok := s.ents[sha]; ok {
-		if _, err := os.Stat(s.path(sha)); !os.IsNotExist(err) {
-			return errCached
-		}
-		// The blob is in the list, but its file isn't on disk. This occurs
-		// if an eviction of an earlier copy of the blob removes the file
-		// after a new fill writes it. Remove the blob from the list, so
-		// that this fill can store it again.
-		s.ll.Remove(e)
-		delete(s.ents, sha)
-		s.usage -= e.Value.(*blobFile).size
+	if s.cachedLocked(sha) {
+		return errCached
 	}
 	if s.filling[sha] != nil {
 		return errFilling
 	}
 	return nil
+}
+
+// cachedLocked reports whether the file of key, a fileKey, is on disk. If key
+// is in the LRU list but its file isn't on disk, cachedLocked removes it from
+// the list. s.mu must be held.
+func (s *Server) cachedLocked(key string) bool {
+	e, ok := s.ents[key]
+	if !ok {
+		return false
+	}
+	if _, err := os.Stat(s.path(key)); !os.IsNotExist(err) {
+		return true
+	}
+	// The file is in the list, but isn't on disk. This occurs if an
+	// eviction of an earlier copy removes the file after a new fill writes
+	// it. Remove it from the list, so that this fill can store it again.
+	s.ll.Remove(e)
+	delete(s.ents, key)
+	s.usage -= e.Value.(*blobFile).size
+	return false
 }
 
 // addFillLocked records the start of a fill of the blob sha. s.mu must be
@@ -428,32 +484,32 @@ func (s *Server) fillSize(sha string) (int64, <-chan struct{}) {
 	return f.size, f.done
 }
 
-// reserve adds the size of the blob sha that a fill is about to write to
-// s.reserved, and it evicts blobs to make space for it.
-func (s *Server) reserve(sha string, size int64) error {
+// reserve adds the size of the file that the fill f is about to write to
+// s.reserved, and it evicts files to make space for it.
+func (s *Server) reserve(f *fill, size int64) error {
 	if size > s.maxBytes {
 		return errBlobTooLarge
 	}
 	s.mu.Lock()
 	s.reserved += size
 	// A GET of the blob can now wait for the fill.
-	s.filling[sha].size = size
+	f.size = size
 	s.mu.Unlock()
 	s.evict()
 	return nil
 }
 
-// commit releases the reservation of a fill. If ok, the fill wrote the blob,
-// and commit adds it to the cache.
-func (s *Server) commit(sha string, size int64, ok bool) {
+// commit releases the reservation of a fill. If ok, the fill wrote the file
+// of key, a fileKey, and commit adds it to the cache.
+func (s *Server) commit(key string, size int64, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reserved -= size
 	if !ok {
 		return
 	}
-	s.ents[sha] = s.ll.PushFront(&blobFile{
-		sha:  sha,
+	s.ents[key] = s.ll.PushFront(&blobFile{
+		key:  key,
 		size: size,
 		used: time.Now(),
 	})
@@ -471,15 +527,15 @@ func (s *Server) evict() {
 		}
 		bf := e.Value.(*blobFile)
 		s.ll.Remove(e)
-		delete(s.ents, bf.sha)
+		delete(s.ents, bf.key)
 		s.usage -= bf.size
-		victims = append(victims, bf.sha)
+		victims = append(victims, bf.key)
 		s.m.evictions.Observe(now.Sub(bf.used).Seconds())
 	}
 	s.mu.Unlock()
-	for _, sha := range victims {
-		if err := os.Remove(s.path(sha)); err != nil && !os.IsNotExist(err) {
-			s.logf("blobserver: evicting %s: %v", sha, err)
+	for _, key := range victims {
+		if err := os.Remove(s.path(key)); err != nil && !os.IsNotExist(err) {
+			s.logf("blobserver: evicting %s: %v", key, err)
 		}
 	}
 }
@@ -604,21 +660,21 @@ func (s *Server) startFill(sha string) error {
 func (s *Server) runFills(sha string, f *fill) {
 	for f != nil {
 		start := time.Now()
-		result := s.fillFromS3(sha)
+		result := s.fillFromS3(sha, f)
 		s.m.fills.WithLabelValues(result).Observe(time.Since(start).Seconds())
 		sha, f = s.endFill(sha, f)
 	}
 }
 
-// fillFromS3 gets the blob sha from S3 and stores it. It returns the result
+// fillFromS3 does the fill f of the blob sha from S3. It returns the result
 // for the fills metric.
-func (s *Server) fillFromS3(sha string) string {
+func (s *Server) fillFromS3(sha string, f *fill) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fillTimeout)
 	defer cancel()
 	rc, size, err := s.get(ctx, sha)
 	if err == nil {
 		defer rc.Close()
-		err = s.store(sha, rc, size)
+		err = s.store(sha, f, rc, size)
 	}
 	switch {
 	case err == nil:
@@ -655,14 +711,14 @@ func (s *Server) serveWarm(w http.ResponseWriter, sha string) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// store reserves space for the size-byte blob sha, reads it from r, and
-// stores it.
-func (s *Server) store(sha string, r io.Reader, size int64) error {
-	if err := s.reserve(sha, size); err != nil {
+// store does the fill f of key, a fileKey: it reserves space for its
+// size-byte file, reads it from r, and stores it.
+func (s *Server) store(key string, f *fill, r io.Reader, size int64) error {
+	if err := s.reserve(f, size); err != nil {
 		return err
 	}
-	err := s.write(sha, r, size)
-	s.commit(sha, size, err == nil)
+	err := s.write(key, r, size)
+	s.commit(key, size, err == nil)
 	// If the fills in progress needed more space than the limit, the
 	// server is above the limit. Evict blobs to go below it again.
 	s.evict()
@@ -673,15 +729,15 @@ func (s *Server) store(sha string, r io.Reader, size int64) error {
 	return nil
 }
 
-// write writes the blob sha from r to disk. It doesn't verify the blob,
-// because the S3 SDK verifies it against the checksum in S3, and the client
-// verifies it again.
-func (s *Server) write(sha string, r io.Reader, size int64) error {
-	path := s.path(sha)
+// write writes the file of key, a fileKey, from r to disk. It doesn't verify
+// a blob, because the S3 SDK verifies it against the checksum in S3, and the
+// client verifies it again.
+func (s *Server) write(key string, r io.Reader, size int64) error {
+	path := s.path(key)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), sha+".*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err
 	}
@@ -690,7 +746,7 @@ func (s *Server) write(sha string, r io.Reader, size int64) error {
 	// Read past size to EOF, because the SDK only verifies the checksum at EOF.
 	n, err := io.Copy(tmp, io.LimitReader(r, size+1))
 	if err != nil {
-		return fmt.Errorf("reading blob: %w", err)
+		return fmt.Errorf("reading %s: %w", key, err)
 	}
 	if n != size {
 		return fmt.Errorf("read %d bytes; want %d", n, size)
@@ -706,11 +762,114 @@ func (s *Server) write(sha string, r io.Reader, size int64) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// FetchFunc gets an object for [Server.Fetch]. It returns its contents and
+// their size.
+type FetchFunc func(ctx context.Context) (rc io.ReadCloser, size int64, err error)
+
+// maxFetchTries is how many times Fetch fetches an object whose file an
+// eviction removes before Fetch can open it.
+const maxFetchTries = 3
+
+// Fetch returns the cached object name, a slash-separated relative path
+// (see [fs.ValidPath]) that doesn't end in ".tmp", opened for reading. If it
+// isn't on disk, Fetch first gets it with get and stores it. Concurrent
+// Fetches of an object call get once.
+//
+// The object shares the Server's size limit and least-recently-used eviction
+// with its blobs. An object must not change: the Server keeps it until
+// eviction.
+func (s *Server) Fetch(ctx context.Context, name string, get FetchFunc) (*os.File, error) {
+	if !validObjectName(name) {
+		return nil, fmt.Errorf("blobserver: bad object name %q", name)
+	}
+	select {
+	case <-s.loaded:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	key := objDir + "/" + name
+	result := "hit"
+	defer func() { s.m.fetches.WithLabelValues(result).Inc() }()
+	for range maxFetchTries {
+		f, err := s.openCached(key)
+		if err == nil {
+			return f, nil
+		}
+		if !os.IsNotExist(err) {
+			result = "error"
+			return nil, err
+		}
+		result = "fetched"
+		s.mu.Lock()
+		fl := s.fetching[key]
+		if fl == nil {
+			if s.cachedLocked(key) {
+				// Stored since the open above.
+				s.mu.Unlock()
+				continue
+			}
+			fl = &fill{size: -1, done: make(chan struct{})}
+			s.fetching[key] = fl
+			go s.runFetch(key, fl, get)
+		}
+		s.mu.Unlock()
+		select {
+		case <-fl.done:
+		case <-ctx.Done():
+			result = "canceled"
+			return nil, ctx.Err()
+		}
+		if fl.err != nil {
+			result = "error"
+			return nil, fl.err
+		}
+	}
+	result = "error"
+	return nil, fmt.Errorf("blobserver: %s was evicted %d times before it could be read; is the cache too small?", name, maxFetchTries)
+}
+
+// openCached opens the file of key, a fileKey, and records the read.
+func (s *Server) openCached(key string) (*os.File, error) {
+	f, err := os.Open(s.path(key))
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	s.touch(key, fi.ModTime())
+	return f, nil
+}
+
+// runFetch does the fill f of the object key, a fileKey, with get, for
+// [Server.Fetch]. It doesn't use the caller's context, so that one caller
+// going away doesn't fail the others.
+func (s *Server) runFetch(key string, f *fill, get FetchFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), fillTimeout)
+	defer cancel()
+	rc, size, err := get(ctx)
+	if err == nil {
+		err = s.store(key, f, rc, size)
+		rc.Close()
+	}
+	if err != nil {
+		err = fmt.Errorf("blobserver: fetching %s: %w", strings.TrimPrefix(key, objDir+"/"), err)
+	}
+	s.mu.Lock()
+	delete(s.fetching, key)
+	s.mu.Unlock()
+	f.err = err
+	close(f.done)
+}
+
 // Collectors returns the Prometheus metrics of the Server, for the caller to
 // register. See [newServerMetrics] for the full documentation.
 func (s *Server) Collectors() []prometheus.Collector {
 	cs := []prometheus.Collector{
 		s.m.requests,
+		s.m.fetches,
 		s.m.fills,
 		s.m.warms,
 		s.m.servedBytes,
@@ -731,6 +890,7 @@ func (s *Server) Collectors() []prometheus.Collector {
 
 type serverMetrics struct {
 	requests        *prometheus.CounterVec
+	fetches         *prometheus.CounterVec
 	fills           *prometheus.HistogramVec
 	warms           *prometheus.CounterVec
 	servedBytes     prometheus.Counter
@@ -760,6 +920,10 @@ func newServerMetrics(s *Server) *serverMetrics {
 			Name: "gocache_blobserver_requests_total",
 			Help: "blob GET and HEAD requests, labeled by method and by result: hit, filling (waited for a fill in progress), miss (not on disk), or error",
 		}, []string{"method", "result"}),
+		fetches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "gocache_blobserver_fetches_total",
+			Help: "Fetch calls for objects other than blobs, labeled by result: hit, fetched (got or waited for the object), canceled, or error",
+		}, []string{"result"}),
 		fills: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "gocache_blobserver_fill_duration_seconds",
 			Help:    "wall time of each fill from S3 after a GET miss or a POST, labeled by result: stored, notfound (not in S3), toolarge (larger than the cache), timeout, or error",
@@ -775,23 +939,23 @@ func newServerMetrics(s *Server) *serverMetrics {
 		}),
 		fillBytes: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "gocache_blobserver_fill_bytes_total",
-			Help: "lz4 bytes stored on disk from S3",
+			Help: "bytes of blobs and objects stored on disk from S3",
 		}),
 		evictions: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "gocache_blobserver_eviction_idle_seconds",
 			Help:    "time since the last GET or fill of each blob evicted from disk",
 			Buckets: prometheus.ExponentialBuckets(60, 4, 10),
 		}),
-		diskBytes: gauge("gocache_blobserver_disk_bytes", "bytes of blobs on disk", func() int64 {
+		diskBytes: gauge("gocache_blobserver_disk_bytes", "bytes of blobs and objects on disk", func() int64 {
 			return s.usage
 		}),
 		reservedBytes: gauge("gocache_blobserver_reserved_bytes", "bytes reserved for fills in progress", func() int64 {
 			return s.reserved
 		}),
-		maxBytes: gauge("gocache_blobserver_max_bytes", "maximum bytes of blobs on disk", func() int64 {
+		maxBytes: gauge("gocache_blobserver_max_bytes", "maximum bytes of blobs and objects on disk", func() int64 {
 			return s.maxBytes
 		}),
-		blobs: gauge("gocache_blobserver_blobs", "blobs on disk", func() int64 {
+		blobs: gauge("gocache_blobserver_blobs", "blobs and objects on disk", func() int64 {
 			return int64(len(s.ents))
 		}),
 		fillsInProgress: gauge("gocache_blobserver_fills_in_progress", "fills from S3 in progress", func() int64 {

@@ -462,7 +462,7 @@ func TestServerLoad(t *testing.T) {
 		}
 		// The GET makes blobs[2] the least recently used blob, and it updates
 		// the old modification time of the file of blobs[1].
-		if got := s.ll.Back().Value.(*blobFile).sha; got != blobs[2].sha {
+		if got := s.ll.Back().Value.(*blobFile).key; got != blobs[2].sha {
 			t.Errorf("least recently used blob = %s; want %s", got, blobs[2].sha)
 		}
 		if fi, err := os.Stat(s.path(blobs[1].sha)); err != nil || time.Since(fi.ModTime()) > relatime {
