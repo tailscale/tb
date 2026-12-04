@@ -23,8 +23,12 @@
 // S3 holds lz4-compressed blobs at "<prefix><sha[:2]>/<sha>.lz4", content
 // addressed by the SHA-256 of the uncompressed bytes, computed by the
 // writer. Blobs are shared across namespaces and never overwritten (PUTs use
-// If-None-Match: *), and readers verify every blob's hash, so a bad blob is
-// a miss rather than a bad build.
+// If-None-Match: *).
+//
+// GETs stream blobs to the client as they read them, from a blob server or
+// S3. As they stream a blob, they hash its content, and they hold back its
+// last byte until the hash is correct. Thus the client gets a short body,
+// and discards it, if the blob is damaged or wrong.
 //
 // A PUT writes its blob before its metadata and returns once both are
 // durable, so an acknowledged PUT is readable from every host. The first PUT
@@ -51,6 +55,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"net/http"
@@ -178,16 +183,16 @@ type Config struct {
 	MaxObjectSize int64
 
 	// MemBudget bounds the bytes of objects buffered in memory at once
-	// while passing through GETs and PUTs. Objects that don't fit are
-	// buffered on disk in SpoolDir instead. Default 256MiB.
+	// while passing through PUTs. Objects that don't fit are buffered on
+	// disk in SpoolDir instead. Default 256MiB.
 	MemBudget int64
 
 	// SpoolDir is where objects that don't fit MemBudget are buffered.
 	// Default os.TempDir().
 	SpoolDir string
 
-	// SpoolCap bounds the total bytes buffered in SpoolDir at once; GETs
-	// and PUTs wait for space beyond it. Default 8GiB.
+	// SpoolCap bounds the total bytes buffered in SpoolDir at once; PUTs
+	// wait for space beyond it. Default 8GiB.
 	SpoolCap int64
 
 	// KnownBlobs is how many S3 blob keys known to exist this process
@@ -456,8 +461,25 @@ func (c *Cache) storageNS(ns Namespace) storageNS {
 	return storageNS(ns)
 }
 
-// Object is a cache hit returned by [Cache.Get]. Its bytes have been
-// verified. Callers must Close it.
+// Format is a format of the bytes of an [Object].
+type Format int
+
+const (
+	// FormatUncompressed is the object's content.
+	FormatUncompressed Format = iota
+
+	// FormatLZ4 is the object's content as an lz4 frame. Only objects that
+	// are stored compressed have it (see [Object.Compressed]).
+	FormatLZ4
+)
+
+var errOpened = errors.New("awscache: object is already open")
+
+// Object is a cache hit returned by [Cache.Get]. Callers must Close it.
+//
+// A blob streams from a blob server or S3 as it's read, so callers can call
+// [Object.Open] only once. The reader holds back the last byte until the
+// SHA-256 of the content is correct (see [holdBack]).
 type Object struct {
 	// OutputID is the Go output ID (hex) stored with the action.
 	OutputID string
@@ -466,42 +488,105 @@ type Object struct {
 	Size int64
 
 	inline []byte // if stored inline
-	sp     *spool // else the lz4 blob
 
-	// storage is where the object came from: "inline" or "s3".
+	// If not stored inline:
+	blob     *srcReader // the lz4 blob
+	blobSize int64      // size of blob
+	sha      string     // the SHA-256 (hex) of the content
+	m        *metrics
+	zd       *lz4Decompressor // used for FormatLZ4, or nil
+	damage   error            // if not nil, the blob is damaged
+
+	opened bool // Open has returned a reader
+
+	// storage is where the object came from: "inline", "blobserver", or "s3".
 	storage string
 }
 
-// Reader returns a reader of the object's uncompressed bytes. It must not be
-// called concurrently with another Reader or LZ4.
-func (o *Object) Reader() (io.Reader, error) {
-	if o.sp == nil {
-		return bytes.NewReader(o.inline), nil
-	}
-	r, err := o.sp.Reader()
-	if err != nil {
-		return nil, err
-	}
-	return lz4.NewReader(r), nil
+// Compressed reports whether the object is stored compressed, and thus
+// whether [Object.Open] can return it in [FormatLZ4].
+func (o *Object) Compressed() bool {
+	return o.blob != nil
 }
 
-// LZ4 returns a reader of the object as an lz4 frame and its size, if the
-// object is stored compressed. Otherwise it returns ok false.
-func (o *Object) LZ4() (r io.Reader, size int64, ok bool) {
-	if o.sp == nil {
-		return nil, 0, false
+// Open returns a reader of the object in format f, and the number of bytes
+// that the reader returns. It is an error to call Open again after it
+// returns a reader, or to ask for FormatLZ4 if the object isn't stored
+// compressed.
+func (o *Object) Open(f Format) (_ io.Reader, size int64, _ error) {
+	if o.opened {
+		return nil, 0, errOpened
 	}
-	sr, err := o.sp.Reader()
-	if err != nil {
-		return nil, 0, false
+
+	var (
+		h     = sha256.New()
+		r     io.Reader
+		check func() error
+	)
+	switch f {
+	case FormatUncompressed:
+		if !o.Compressed() {
+			o.opened = true
+			return bytes.NewReader(o.inline), o.Size, nil
+		}
+		r = io.TeeReader(lz4.NewReader(o.blob), h)
+		size = o.Size
+		check = func() error {
+			return o.checkSum(h)
+		}
+	case FormatLZ4:
+		if !o.Compressed() {
+			return nil, 0, errors.New("awscache: object isn't stored compressed")
+		}
+		o.zd = newLZ4Decompressor(h)
+		r = io.TeeReader(o.blob, o.zd)
+		size = o.blobSize
+		check = func() error {
+			if err := o.zd.Close(); err != nil {
+				return err
+			}
+			return o.checkSum(h)
+		}
+	default:
+		return nil, 0, fmt.Errorf("awscache: unknown format %d", f)
 	}
-	return sr, o.sp.Size(), true
+	o.opened = true
+
+	// Hold back the last byte until check returns nil.
+	hb := &holdBack{
+		r:     r,
+		size:  size,
+		check: check,
+	}
+	reader := readerFunc(func(p []byte) (int, error) {
+		n, err := hb.Read(p)
+		if _, isSrc := errors.AsType[srcError](err); err != nil && err != io.EOF && !isSrc {
+			if o.damage == nil {
+				o.m.corruptBlobs.Inc()
+				o.damage = fmt.Errorf("damaged blob %s from %s: %w", o.sha, o.storage, err)
+			}
+			err = o.damage
+		}
+		return n, err
+	})
+	return reader, size, nil
 }
 
-// Close releases the object's buffer.
+// checkSum checks that h is the hash of the object's content.
+func (o *Object) checkSum(h hash.Hash) error {
+	if got := hex.EncodeToString(h.Sum(nil)); got != o.sha {
+		return fmt.Errorf("content has sha256 %s", got)
+	}
+	return nil
+}
+
+// Close releases the object's resources.
 func (o *Object) Close() error {
-	if o.sp != nil {
-		o.sp.Close()
+	if o.zd != nil {
+		o.zd.abort()
+	}
+	if o.Compressed() {
+		return o.blob.Close()
 	}
 	return nil
 }
@@ -526,7 +611,7 @@ func validHex(x string) bool {
 var ErrBadID = errors.New("awscache: malformed action or output ID")
 
 // Get looks up actionID in the namespaces g may read, returning (nil, nil)
-// on a miss. A hit's bytes are fetched and verified before Get returns.
+// on a miss. A hit's bytes stream from storage as they're read.
 func (c *Cache) Get(ctx context.Context, g Grant, actionID string) (*Object, error) {
 	o, _, err := c.get(ctx, g, actionID)
 	return o, err
@@ -558,12 +643,22 @@ func (c *Cache) get(ctx context.Context, g Grant, actionID string) (_ *Object, b
 		c.m.corruptBlobs.Inc()
 		return nil, false, nil
 	}
-	sp, storage, err := c.fetchBlob(ctx, key, e)
-	if err != nil || sp == nil {
+	blob, storage, err := c.fetchBlob(ctx, key, e)
+	if err != nil || blob == nil {
 		return nil, false, err
 	}
 	bumped = c.bumper.maybeEnqueue(key, e.AccessTime)
-	return &Object{OutputID: e.OutputID, Size: e.Size, sp: sp, storage: storage}, bumped, nil
+	return &Object{
+		OutputID: e.OutputID,
+		Size:     e.Size,
+		blob: &srcReader{
+			rc: blob,
+		},
+		blobSize: e.StoredSize,
+		sha:      e.SHA256,
+		m:        c.m,
+		storage:  storage,
+	}, bumped, nil
 }
 
 // lookupAction finds actionID in the global namespace or, failing that, g's
@@ -599,22 +694,25 @@ func (c *Cache) lookupAction(ctx context.Context, g Grant, actionID string) (key
 	}
 }
 
-// fetchBlob fetches the blob of the non-inline action e (at key) into a
-// spool and verifies it, returning (nil, "", nil) if it's missing or bad.
-// It returns the storage it fetched from, either "blobserver" or "s3".
-func (c *Cache) fetchBlob(ctx context.Context, key string, e *actionEntry) (_ *spool, storage string, _ error) {
+// fetchBlob opens the blob of the non-inline action e (at key), returning
+// (nil, "", nil) if it's missing or isn't the size e says. It returns the
+// storage it opened, either "blobserver" or "s3".
+//
+// Once fetchBlob returns, a GET can't fall back to S3. If the blob server
+// fails during the stream, the GET fails, and cmd/go treats it as a miss.
+func (c *Cache) fetchBlob(ctx context.Context, key string, e *actionEntry) (_ io.ReadCloser, storage string, _ error) {
 	// Bound what we'll read, in case the entry is corrupt. lz4 frames of
 	// incompressible data are a little larger than the data.
-	if e.StoredSize < 0 || e.StoredSize > max(e.Size, 0)+e.Size/128+1<<10 {
+	if e.Size < 0 || e.StoredSize < 0 || e.StoredSize > e.Size+e.Size/128+1<<10 {
 		c.logf("awscache: GET %s: corrupt entry: stored size %d for size %d", key, e.StoredSize, e.Size)
 		c.m.corruptBlobs.Inc()
 		return nil, "", nil
 	}
 
 	if c.poolBlobs != nil {
-		sp, err := c.fetchBlobFromPool(ctx, e)
-		if sp != nil {
-			return sp, "blobserver", nil
+		rc, err := c.fetchBlobFromPool(ctx, e)
+		if rc != nil {
+			return rc, "blobserver", nil
 		}
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
@@ -624,17 +722,19 @@ func (c *Cache) fetchBlob(ctx context.Context, key string, e *actionEntry) (_ *s
 		}
 	}
 
-	sp, err := c.fetchBlobFromS3(ctx, key, e)
+	rc, err := c.fetchBlobFromS3(ctx, key, e)
 	if err != nil {
 		return nil, "", err
 	}
-	if sp == nil {
+	if rc == nil {
 		return nil, "", nil
 	}
-	return sp, "s3", nil
+	return rc, "s3", nil
 }
 
-func (c *Cache) fetchBlobFromPool(ctx context.Context, e *actionEntry) (*spool, error) {
+// fetchBlobFromPool opens the blob of e on the blob server that owns it.
+// The blob server's response must have the size e says.
+func (c *Cache) fetchBlobFromPool(ctx context.Context, e *actionEntry) (io.ReadCloser, error) {
 	s, ok := c.poolBlobs.pick(e.SHA256)
 	if !ok {
 		c.m.poolFallbacks.WithLabelValues("down").Inc()
@@ -647,31 +747,19 @@ func (c *Cache) fetchBlobFromPool(ctx context.Context, e *actionEntry) (*spool, 
 		c.m.poolFallbacks.WithLabelValues("miss").Inc()
 		return nil, err
 	}
+	// This measures time to first byte; the body streams afterwards.
 	c.m.observeOp("blobserver", "GetBlob", cmpResult("ok", err), start)
 	if err != nil {
 		c.m.poolFallbacks.WithLabelValues("error").Inc()
 		return nil, err
 	}
-	defer rc.Close()
-	sp, err := c.newSpool(ctx, e.StoredSize)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := io.Copy(sp, io.LimitReader(rc, e.StoredSize+1)); err != nil || n != e.StoredSize {
-		sp.Close()
-		c.m.poolFallbacks.WithLabelValues("error").Inc()
-		return nil, fmt.Errorf("reading blob %s from %s: %d bytes, %v", e.SHA256, s.base, n, err)
-	}
-	if err := verifyLZ4(sp, e.Size, e.SHA256); err != nil {
-		sp.Close()
-		c.m.poolFallbacks.WithLabelValues("corrupt").Inc()
-		return nil, fmt.Errorf("blob %s from %s: %w", e.SHA256, s.base, err)
-	}
-	return sp, nil
+	return rc, nil
 }
 
-func (c *Cache) fetchBlobFromS3(ctx context.Context, key string, e *actionEntry) (*spool, error) {
-	rc, _, err := c.s3blobs.Get(ctx, e.SHA256)
+// fetchBlobFromS3 opens the blob of e in S3, returning (nil, nil) if it's
+// missing or isn't the size e says.
+func (c *Cache) fetchBlobFromS3(ctx context.Context, key string, e *actionEntry) (io.ReadCloser, error) {
+	rc, size, err := c.s3blobs.Get(ctx, e.SHA256)
 	if errors.Is(err, ErrBlobNotFound) {
 		// PUT writes the blob before the action, so this means the
 		// scrubber deleted the blob after this action's last use. Treat it
@@ -687,49 +775,13 @@ func (c *Cache) fetchBlobFromS3(ctx context.Context, key string, e *actionEntry)
 	if err != nil {
 		return nil, fmt.Errorf("fetching blob %s: %w", e.SHA256, err)
 	}
-	defer rc.Close()
-
-	sp, err := c.newSpool(ctx, e.StoredSize)
-	if err != nil {
-		return nil, err
-	}
-	if n, err := io.Copy(sp, io.LimitReader(rc, e.StoredSize+1)); err != nil {
-		sp.Close()
-		return nil, fmt.Errorf("reading blob %s: %w", e.SHA256, err)
-	} else if n != e.StoredSize {
-		sp.Close()
-		c.logf("awscache: GET %s: blob %s is %d bytes; want %d", key, e.SHA256, n, e.StoredSize)
+	if size != e.StoredSize {
+		rc.Close()
+		c.logf("awscache: GET %s: blob %s is %d bytes; want %d", key, e.SHA256, size, e.StoredSize)
 		c.m.corruptBlobs.Inc()
 		return nil, nil
 	}
-	if err := verifyLZ4(sp, e.Size, e.SHA256); err != nil {
-		sp.Close()
-		c.logf("awscache: GET %s: blob %s: %v", key, e.SHA256, err)
-		c.m.corruptBlobs.Inc()
-		return nil, nil
-	}
-	return sp, nil
-}
-
-// verifyLZ4 checks that sp holds an lz4 frame of size bytes whose SHA-256
-// is wantHex.
-func verifyLZ4(sp *spool, size int64, wantHex string) error {
-	r, err := sp.Reader()
-	if err != nil {
-		return err
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, io.LimitReader(lz4.NewReader(r), size+1))
-	if err != nil {
-		return fmt.Errorf("decompressing: %w", err)
-	}
-	if n != size {
-		return fmt.Errorf("decompressed to %d bytes; want %d", n, size)
-	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != wantHex {
-		return fmt.Errorf("content has sha256 %s", got)
-	}
-	return nil
+	return rc, nil
 }
 
 // putResult is the outcome of a put: whether and where it stored the object.

@@ -29,17 +29,12 @@ func TestBlobPoolFallback(t *testing.T) {
 		env.putBlob(writer, id, objs[id])
 	}
 
-	corrupt := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/blob/"), ".lz4")
-		b := env.blobs.blobs[blobKey("pfx/", sha)]
-		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
-		w.Write(make([]byte, len(b)))
-	}))
-	t.Cleanup(corrupt.Close)
+	miss := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(miss.Close)
 	gone := httptest.NewServer(http.NotFoundHandler())
 	gone.Close()
 
-	c := env.newCache(func(cfg *Config) { cfg.BlobServers = []string{corrupt.URL, gone.URL} })
+	c := env.newCache(func(cfg *Config) { cfg.BlobServers = []string{miss.URL, gone.URL} })
 	cl := env.newClient(c, Grant{})
 	for _, id := range ids {
 		cl.wantHit(id, "0b"+id, objs[id])
@@ -49,14 +44,38 @@ func TestBlobPoolFallback(t *testing.T) {
 	}
 
 	fb := func(reason string) float64 { return testutil.ToFloat64(c.m.poolFallbacks.WithLabelValues(reason)) }
-	if fb("corrupt") == 0 {
-		t.Error("no corrupt fallbacks")
+	if fb("miss") == 0 {
+		t.Error("no miss fallbacks")
 	}
 	if fb("error") != 1 {
 		t.Errorf("error fallbacks = %v; want 1, then the server is down", fb("error"))
 	}
 	if fb("down") == 0 {
 		t.Error("no down fallbacks")
+	}
+}
+
+// TestBlobPoolDamagedBlob checks that a GET fails if the blob server sends
+// a damaged blob. The GET streams the blob, so it can't fall back to S3.
+func TestBlobPoolDamagedBlob(t *testing.T) {
+	env := newTestEnv(t)
+	env.putBlob(env.newCache(nil), "eded01", randBytes(1000))
+
+	damaged := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sha := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/blob/"), ".lz4")
+		env.blobs.mu.Lock()
+		b := bytes.Clone(env.blobs.blobs[blobKey("pfx/", sha)])
+		env.blobs.mu.Unlock()
+		b[len(b)/2] ^= 1
+		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+		w.Write(b)
+	}))
+	t.Cleanup(damaged.Close)
+
+	c := env.newCache(func(cfg *Config) { cfg.BlobServers = []string{damaged.URL} })
+	env.newClient(c, Grant{}).wantBroken("eded01")
+	if got := testutil.ToFloat64(c.m.corruptBlobs); got != 1 {
+		t.Errorf("corrupt blobs = %v; want 1", got)
 	}
 }
 

@@ -4,9 +4,11 @@
 // Package blobserver has a read-through disk cache of the S3 blobs of an
 // [awscache.Cache].
 //
-// A [Server] is a latency optimization only. Clients verify every blob that
-// they get from a Server, and they use S3 when a Server fails, is down, or
-// doesn't have a blob.
+// A [Server] is a latency optimization only. Clients use S3 when a Server is
+// down, doesn't have a blob, or fails before it sends the response headers.
+// Clients stream each blob from a Server and verify it as they stream it. If
+// the blob is damaged, or the Server fails during the stream, the client's GET
+// fails and doesn't fall back to S3.
 //
 // It has no access control and uses its own AWS credentials, so it bypasses
 // read access control of the S3 bucket under its prefix for any client that can

@@ -55,7 +55,7 @@ func TestRealAWS(t *testing.T) {
 		if err != nil || o == nil {
 			t.Fatalf("Get(%d bytes) = %v, %v", size, o, err)
 		}
-		r, err := o.Reader()
+		r, _, err := o.Open(FormatUncompressed)
 		if err != nil {
 			t.Fatal(err)
 		}

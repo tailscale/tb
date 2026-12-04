@@ -10,9 +10,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +288,23 @@ func (cl *client) wantMiss(actionID string) {
 	}
 }
 
+// wantBroken checks that a GET of actionID fails, and that the client
+// doesn't keep anything.
+func (cl *client) wantBroken(actionID string) {
+	cl.t.Helper()
+	dir := cl.t.TempDir()
+	cl.hc.Disk = &cachers.DiskCache{Dir: dir}
+	if out, _, err := cl.hc.Get(context.Background(), actionID); err == nil {
+		cl.t.Fatalf("Get(%s) = %q, nil; want error", actionID, out)
+	}
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			cl.t.Errorf("Get(%s) failed, but the client kept %s", actionID, path)
+		}
+		return nil
+	})
+}
+
 func randBytes(n int) []byte {
 	b := make([]byte, n)
 	rand.Read(b)
@@ -474,7 +493,7 @@ func TestBadBlobs(t *testing.T) {
 	delete(env.blobs.blobs, blobKey("pfx/", e3.SHA256))
 	env.blobs.mu.Unlock()
 
-	cl.wantMiss("ffff01")
+	cl.wantBroken("ffff01")
 	cl.wantMiss("ffff02")
 	cl.wantMiss("ffff03")
 	if got := testutil.ToFloat64(c.m.corruptBlobs); got != 2 {
@@ -482,6 +501,118 @@ func TestBadBlobs(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(c.m.danglingActions); got != 1 {
 		t.Errorf("dangling actions = %v; want 1", got)
+	}
+}
+
+// TestDamagedBlob checks that a GET of a blob of the right size with damaged
+// content fails before the end of the response, with and without lz4.
+func TestDamagedBlob(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.newCache(nil)
+	cl := env.newClient(c, writeGlobal)
+	data := randBytes(1000)
+	cl.put("fafa01", "0f01", data)
+
+	e, _ := env.meta.get(actionKey(c.globalNS, "fafa01"))
+	env.blobs.mu.Lock()
+	b := env.blobs.blobs[blobKey("pfx/", e.SHA256)]
+	b[len(b)/2] ^= 1
+	env.blobs.mu.Unlock()
+
+	cl.wantBroken("fafa01")
+
+	req, _ := http.NewRequest("GET", cl.ts.URL+"/action/fafa01", nil)
+	req.Header.Set("Want-Object", "1")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	got, err := io.ReadAll(res.Body)
+	if err == nil || len(got) >= len(data) {
+		t.Errorf("GET without lz4: read %d bytes, %v; want fewer than %d bytes and an error", len(got), err, len(data))
+	}
+	if got := testutil.ToFloat64(c.m.corruptBlobs); got != 2 {
+		t.Errorf("corrupt blobs = %v; want 2", got)
+	}
+}
+
+// TestObjectOpen checks the formats of Object.Open, and that Open can return
+// a reader only once.
+func TestObjectOpen(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.newCache(nil)
+	ctx := context.Background()
+	inline := []byte("small")
+	blob := randBytes(1000)
+	if err := c.Put(ctx, writeGlobal, "abab01", "0a01", int64(len(inline)), bytes.NewReader(inline)); err != nil {
+		t.Fatal(err)
+	}
+	env.putBlob(c, "abab02", blob)
+
+	get := func(actionID string) *Object {
+		t.Helper()
+		o, err := c.Get(ctx, Grant{}, actionID)
+		if err != nil || o == nil {
+			t.Fatalf("Get(%s) = %v, %v", actionID, o, err)
+		}
+		t.Cleanup(func() { o.Close() })
+		return o
+	}
+	read := func(o *Object, f Format) ([]byte, int64) {
+		t.Helper()
+		r, size, err := o.Open(f)
+		if err != nil {
+			t.Fatalf("Open(%v): %v", f, err)
+		}
+		b, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatalf("Open(%v): reading: %v", f, err)
+		}
+		if int64(len(b)) != size {
+			t.Fatalf("Open(%v): read %d bytes; size %d", f, len(b), size)
+		}
+		return b, size
+	}
+
+	// An inline object has no lz4 format. Asking for it doesn't open the
+	// object.
+	o := get("abab01")
+	if o.Compressed() {
+		t.Error("inline object is compressed")
+	}
+	if _, _, err := o.Open(FormatLZ4); err == nil {
+		t.Error("Open(FormatLZ4) of an inline object succeeded")
+	}
+	if got, _ := read(o, FormatUncompressed); !bytes.Equal(got, inline) {
+		t.Errorf("inline content = %q; want %q", got, inline)
+	}
+	if _, _, err := o.Open(FormatUncompressed); err != errOpened {
+		t.Errorf("second Open = %v; want %v", err, errOpened)
+	}
+
+	o = get("abab02")
+	if !o.Compressed() {
+		t.Error("blob object isn't compressed")
+	}
+	if got, _ := read(o, FormatUncompressed); !bytes.Equal(got, blob) {
+		t.Error("blob content is wrong")
+	}
+	if _, _, err := o.Open(FormatLZ4); err != errOpened {
+		t.Errorf("second Open = %v; want %v", err, errOpened)
+	}
+
+	o = get("abab02")
+	zb, _ := read(o, FormatLZ4)
+	if got, err := io.ReadAll(lz4.NewReader(bytes.NewReader(zb))); err != nil || !bytes.Equal(got, blob) {
+		t.Errorf("lz4 content: %d bytes, %v; want the blob", len(got), err)
+	}
+	if _, _, err := o.Open(FormatUncompressed); err != errOpened {
+		t.Errorf("second Open = %v; want %v", err, errOpened)
+	}
+
+	if _, _, err := get("abab02").Open(Format(99)); err == nil {
+		t.Error("Open(Format(99)) succeeded")
 	}
 }
 

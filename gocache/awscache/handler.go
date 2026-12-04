@@ -183,20 +183,21 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request) {
 	hdr := w.Header()
 	hdr.Set("Content-Type", "application/octet-stream")
 	hdr.Set("Go-Output-Id", o.OutputID)
-	var body io.Reader
-	if zr, zsize, ok := o.LZ4(); ok && requestAcceptsEncoding(r, "lz4") {
+	format := FormatUncompressed
+	if o.Compressed() && requestAcceptsEncoding(r, "lz4") {
+		format = FormatLZ4
+	}
+	body, size, err := o.Open(format)
+	if err != nil {
+		c.logf("awscache: GET %s: %v", actionID, err)
+		typ = "error"
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	hdr.Set("Content-Length", strconv.FormatInt(size, 10))
+	if format == FormatLZ4 {
 		hdr.Set("Content-Encoding", "lz4")
-		hdr.Set("Content-Length", strconv.FormatInt(zsize, 10))
 		hdr.Set("X-Uncompressed-Length", strconv.FormatInt(o.Size, 10))
-		body = zr
-	} else {
-		hdr.Set("Content-Length", strconv.FormatInt(o.Size, 10))
-		body, err = o.Reader()
-		if err != nil {
-			typ = "error"
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
 	}
 	if r.Method == "HEAD" {
 		return
@@ -207,7 +208,7 @@ func (h *Handler) serveGet(w http.ResponseWriter, r *http.Request) {
 	if err != nil && r.Context().Err() == nil {
 		// Headers are already sent, so all we can do is cut the response
 		// short; the client sees a short body and errors.
-		c.logf("awscache: GET %s: writing response: %v", actionID, err)
+		c.logf("awscache: GET %s: sending response: %v", actionID, err)
 		typ = "error"
 	}
 }

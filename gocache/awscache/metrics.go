@@ -81,11 +81,11 @@ func newMetrics() *metrics {
 		}),
 		corruptBlobs: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "gocache_aws_corrupt_blobs_total",
-			Help: "gets whose blob failed to decompress or didn't match its SHA-256 or size, served as misses; should be zero",
+			Help: "gets whose entry or blob was bad (wrong size, doesn't decompress, or doesn't match its SHA-256); a miss if found before the response headers, else a short response that the client discards; should be zero",
 		}),
 		poolFallbacks: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "gocache_aws_blob_server_fallbacks_total",
-			Help: "blob gets that went to S3 because the blob server didn't have the blob or failed, labeled by reason: miss (not on the server), down (recently unreachable), error, or corrupt",
+			Help: "blob gets that went to S3 because the blob server didn't have the blob or failed, labeled by reason: miss (not on the server), down (recently unreachable), or error",
 		}, []string{"reason"}),
 		blobUploads: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "gocache_aws_blob_uploads_total",
@@ -101,11 +101,11 @@ func newMetrics() *metrics {
 		}, []string{"how"}),
 		spoolBytes: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "gocache_aws_spool_reserved_bytes",
-			Help: "bytes reserved by in-flight gets and puts buffering objects, labeled by where (mem or disk)",
+			Help: "bytes reserved by in-flight puts buffering objects, labeled by where (mem or disk)",
 		}, []string{"where"}),
 		spoolBlocked: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "gocache_aws_spool_blocked_total",
-			Help: "gets and puts that had to wait for disk spool capacity",
+			Help: "puts that had to wait for disk spool capacity",
 		}),
 		atimeQueued: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "gocache_aws_atime_bumps_queued_total",
