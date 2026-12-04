@@ -128,7 +128,7 @@ func TestRealAWS(t *testing.T) {
 		if err != nil || o == nil {
 			t.Fatalf("Get through Server = %v, %v", o, err)
 		}
-		r, err := o.Reader()
+		r, _, err := o.Open(awscache.FormatUncompressed)
 		if err != nil {
 			t.Fatal(err)
 		}
