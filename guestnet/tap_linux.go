@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
+	"strconv"
 	"syscall"
 
 	"github.com/tailscale/netlink"
@@ -63,22 +65,25 @@ var (
 // be up. It needs CAP_NET_RAW and CAP_NET_ADMIN.
 //
 // It keeps the host's network stack off the interface entirely: a tc clsact
-// qdisc with a match-all drop filter on the interface's ingress drops every
+// qdisc with a drop-everything filter on the interface's ingress drops every
 // frame from the guest right after the AF_PACKET socket sees it, before any
 // protocol handler does. As defense in depth, it also disables IPv6, ARP
 // replies and forwarding on the interface. It fails if it can't do any of
 // that, except for settings that don't exist (such as IPv6's, if IPv6 is
-// disabled host-wide). Deleting the interface removes all of it.
+// disabled host-wide), unless the environment variable named by
+// [BestEffortIsolationEnv] is true, in which case it logs the failure and
+// continues. Deleting the interface removes all of it.
 func NewTAPLink(ifname string) (*TAPLink, error) {
 	link, err := netlink.LinkByName(ifname)
 	if err != nil {
 		return nil, fmt.Errorf("guestnet: TAP %q: %w", ifname, err)
 	}
-	if err := dropIngress(link); err != nil {
-		return nil, fmt.Errorf("guestnet: TAP %q: %w", ifname, err)
-	}
-	if err := quietInterface(ifname); err != nil {
-		return nil, fmt.Errorf("guestnet: TAP %q: %w", ifname, err)
+	if err := isolateFromHost(link, ifname); err != nil {
+		err = fmt.Errorf("guestnet: TAP %q: %w", ifname, err)
+		if !bestEffortIsolation() {
+			return nil, err
+		}
+		log.Printf("%v; continuing because %s is set, so the host's network stack may see the guest's traffic", err, BestEffortIsolationEnv)
 	}
 
 	// Protocol 0 receives nothing until Bind names the protocol along with
@@ -124,10 +129,46 @@ func NewTAPLink(ifname string) (*TAPLink, error) {
 	return &TAPLink{f: f, rc: rc}, nil
 }
 
+// BestEffortIsolationEnv is the name of an environment variable that, if
+// set to a true value (as parsed by [strconv.ParseBool]), makes
+// [NewTAPLink] log failures to keep the host's network stack off the TAP
+// rather than fail. It's for trusted guests on hosts whose kernels lack
+// what the isolation needs, such as when building VM images.
+const BestEffortIsolationEnv = "GUESTNET_TAP_ISOLATION_BEST_EFFORT"
+
+// bestEffortIsolation reports whether [BestEffortIsolationEnv] is set to a
+// true value.
+func bestEffortIsolation() bool {
+	v, _ := strconv.ParseBool(os.Getenv(BestEffortIsolationEnv))
+	return v
+}
+
+// testIsolationErr, if non-nil, is returned by isolateFromHost, for tests.
+var testIsolationErr error
+
+// isolateFromHost keeps the host's network stack off link, named ifname.
+func isolateFromHost(link netlink.Link, ifname string) error {
+	if testIsolationErr != nil {
+		return testIsolationErr
+	}
+	if err := dropIngress(link); err != nil {
+		return err
+	}
+	return quietInterface(ifname)
+}
+
+// testSkipMatchAll, if true, makes dropIngress skip the matchall filter and
+// use its u32 fallback, for testing on kernels that have both.
+var testSkipMatchAll bool
+
 // dropIngress adds a clsact qdisc to link with an ingress filter that drops
 // everything. AF_PACKET sockets see frames before tc ingress does, so
 // TAPLink still reads them; the host's protocol handlers come after it, so
 // they never do.
+//
+// The filter is a matchall filter if the kernel has it, else a u32 filter
+// that matches every frame. Some kernels, such as Amazon Linux 2023's, are
+// built without matchall (CONFIG_NET_CLS_MATCHALL) but have u32.
 func dropIngress(link netlink.Link) error {
 	idx := link.Attrs().Index
 	qdisc := &netlink.GenericQdisc{
@@ -141,20 +182,38 @@ func dropIngress(link netlink.Link) error {
 	if err := netlink.QdiscReplace(qdisc); err != nil {
 		return fmt.Errorf("adding clsact qdisc: %w", err)
 	}
-	filter := &netlink.MatchAll{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: idx,
-			Parent:    netlink.HANDLE_MIN_INGRESS,
-			Handle:    netlink.MakeHandle(0, 1),
-			Priority:  1,
-			Protocol:  unix.ETH_P_ALL,
-		},
-		Actions: []netlink.Action{
-			&netlink.GenericAction{ActionAttrs: netlink.ActionAttrs{Action: netlink.TC_ACT_SHOT}},
-		},
+	attrs := netlink.FilterAttrs{
+		LinkIndex: idx,
+		Parent:    netlink.HANDLE_MIN_INGRESS,
+		Handle:    netlink.MakeHandle(0, 1),
+		Priority:  1,
+		Protocol:  unix.ETH_P_ALL,
 	}
-	if err := netlink.FilterReplace(filter); err != nil {
-		return fmt.Errorf("adding ingress drop filter: %w", err)
+	drop := []netlink.Action{
+		&netlink.GenericAction{ActionAttrs: netlink.ActionAttrs{Action: netlink.TC_ACT_SHOT}},
+	}
+	var matchAllErr error
+	if !testSkipMatchAll {
+		matchAllErr = netlink.FilterReplace(&netlink.MatchAll{FilterAttrs: attrs, Actions: drop})
+		if matchAllErr == nil {
+			return nil
+		}
+	}
+	// A u32 filter with one all-zero key (mask 0) matches every frame.
+	u32 := &netlink.U32{
+		FilterAttrs: attrs,
+		Sel: &netlink.TcU32Sel{
+			Flags: netlink.TC_U32_TERMINAL,
+			Nkeys: 1,
+			Keys:  []netlink.TcU32Key{{}},
+		},
+		Actions: drop,
+	}
+	if err := netlink.FilterReplace(u32); err != nil {
+		if matchAllErr != nil {
+			return fmt.Errorf("adding ingress drop filter: matchall: %w; u32: %w", matchAllErr, err)
+		}
+		return fmt.Errorf("adding ingress drop filter: u32: %w", err)
 	}
 	return nil
 }

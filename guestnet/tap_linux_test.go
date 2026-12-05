@@ -117,10 +117,74 @@ func skipWithoutTAPPrivileges(t *testing.T) {
 }
 
 // TestTAPLink runs a TAPLink on a real TAP, playing the VMM with its own file
-// descriptor for the TAP. It needs CAP_NET_ADMIN and CAP_NET_RAW; without
-// them, it is skipped.
+// descriptor for the TAP, once with each kind of ingress drop filter: the
+// matchall filter (skipped if the kernel lacks it) and the u32 fallback. It
+// needs CAP_NET_ADMIN and CAP_NET_RAW; without them, it is skipped.
 func TestTAPLink(t *testing.T) {
 	skipWithoutTAPPrivileges(t)
+	t.Run("matchall", func(t *testing.T) { testTAPLink(t, false) })
+	t.Run("u32", func(t *testing.T) {
+		testSkipMatchAll = true
+		t.Cleanup(func() { testSkipMatchAll = false })
+		testTAPLink(t, true)
+	})
+}
+
+// TestTAPLinkBestEffortIsolation checks that NewTAPLink fails if it can't
+// isolate the TAP from the host, unless BestEffortIsolationEnv is set.
+func TestTAPLinkBestEffortIsolation(t *testing.T) {
+	skipWithoutTAPPrivileges(t)
+	name := fmt.Sprintf("gnbe%d", os.Getpid()%100000)
+	openTAP(t, name)
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		t.Fatal(err)
+	}
+	testIsolationErr = errors.New("no isolation for you")
+	t.Cleanup(func() { testIsolationErr = nil })
+
+	t.Setenv(BestEffortIsolationEnv, "")
+	if tl, err := NewTAPLink(name); err == nil {
+		tl.Close()
+		t.Fatal("NewTAPLink succeeded without isolation; want error")
+	}
+
+	t.Setenv(BestEffortIsolationEnv, "1")
+	tl, err := NewTAPLink(name)
+	if err != nil {
+		t.Fatalf("NewTAPLink with %s=1: %v", BestEffortIsolationEnv, err)
+	}
+	tl.Close()
+}
+
+// dropAllKind reports which kind of ingress filter that drops every frame f
+// is: "matchall", "u32" (one key that matches anything), or "" if neither.
+func dropAllKind(f netlink.Filter) string {
+	var kind string
+	var actions []netlink.Action
+	switch f := f.(type) {
+	case *netlink.MatchAll:
+		kind, actions = "matchall", f.Actions
+	case *netlink.U32:
+		if f.Sel == nil || f.Sel.Nkeys != 1 || len(f.Sel.Keys) != 1 || f.Sel.Keys[0].Mask != 0 {
+			return ""
+		}
+		kind, actions = "u32", f.Actions
+	default:
+		return ""
+	}
+	if len(actions) != 1 || actions[0].Attrs().Action != netlink.TC_ACT_SHOT {
+		return ""
+	}
+	return kind
+}
+
+// testTAPLink tests a TAPLink whose ingress drop filter is the u32 fallback
+// if wantU32, else matchall.
+func testTAPLink(t *testing.T, wantU32 bool) {
 	name := fmt.Sprintf("gntest%d", os.Getpid()%100000)
 	vmm := openTAP(t, name)
 	link, err := netlink.LinkByName(name)
@@ -144,8 +208,16 @@ func TestTAPLink(t *testing.T) {
 	if len(filters) != 1 {
 		t.Fatalf("got %d ingress filters, want 1: %+v", len(filters), filters)
 	}
-	if ma, ok := filters[0].(*netlink.MatchAll); !ok || len(ma.Actions) != 1 || ma.Actions[0].Attrs().Action != netlink.TC_ACT_SHOT {
-		t.Fatalf("ingress filter = %+v, want a match-all drop", filters[0])
+	want := "matchall"
+	if wantU32 {
+		want = "u32"
+	}
+	switch got := dropAllKind(filters[0]); {
+	case got == want:
+	case got == "u32" && want == "matchall":
+		t.Skip("kernel lacks the matchall filter; the u32 subtest covers its fallback")
+	default:
+		t.Fatalf("ingress filter = %+v, want a %s drop-all filter", filters[0], want)
 	}
 
 	// frame returns an Ethernet frame with an experimental EtherType, which
