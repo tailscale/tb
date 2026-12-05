@@ -23,6 +23,11 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: go test ./...
+      # The guestnet TAP tests need CAP_NET_ADMIN and CAP_NET_RAW, and skip
+      # without them, as in the step above. Run them again as root.
+      - name: guestnet TAP tests as root
+        if: runner.os == 'Linux'
+        run: go test -exec sudo -count=1 -v -run 'TestTAPLink' ./guestnet/
 
   # aws-emulator runs the tests that need AWS against AWS Emulator.
   # It runs every test, in every package, whose name starts with TestRealAWS.
