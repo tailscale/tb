@@ -153,6 +153,13 @@ func (c *Snapshot) readPageData(buf []byte, pageNum int64) error {
 func (c *Snapshot) ReadAt(p []byte, off int64) (int, error) {
 	length := uint64(len(p))
 	c.server.readBytes.Add(int64(length))
+	if length == 0 {
+		return 0, nil
+	}
+
+	if c.server.cache == nil {
+		return c.readAtUncached(p, off)
+	}
 
 	pageSize := uint64(c.server.pageSize)
 
@@ -176,12 +183,110 @@ func (c *Snapshot) ReadAt(p []byte, off int64) (int, error) {
 			// Partial page; need a scratch buffer from the pool.
 			bufp := c.server.pageBufPool.Get().(*[]byte)
 			if err := c.readPageData(*bufp, pageNum); err != nil {
+				c.server.pageBufPool.Put(bufp)
 				return int(pos), err
 			}
 			copy(p[pos:pos+n], (*bufp)[pageOffset:pageOffset+n])
 			c.server.pageBufPool.Put(bufp)
 		}
 		pos += n
+	}
+	return int(pos), nil
+}
+
+// readAtUncached serves ReadAt when the server has no page cache (WithMaxMem(0)).
+// It inspects dirtyPages once under c.mu and coalesces contiguous clean spans
+// into single base image ReadAt calls.
+func (c *Snapshot) readAtUncached(p []byte, off int64) (int, error) {
+	pageSize := uint64(c.server.pageSize)
+	length := uint64(len(p))
+	startOff := uint64(off)
+	firstPage := int64(startOff / pageSize)
+	lastPage := int64((startOff + length - 1) / pageSize)
+
+	type dirtyRead struct {
+		pageNum  int64
+		dirtyNum int
+	}
+	var dirtyBuf [8]dirtyRead
+	dirty := dirtyBuf[:0]
+
+	c.mu.Lock()
+	if len(c.dirtyPages) > 0 {
+		for pageNum := firstPage; pageNum <= lastPage; pageNum++ {
+			if dp, ok := c.dirtyPages[pageNum]; ok {
+				c.slots[dp.dirtyNum].readers++
+				dirty = append(dirty, dirtyRead{pageNum: pageNum, dirtyNum: dp.dirtyNum})
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if len(dirty) == 0 {
+		numPages := lastPage - firstPage + 1
+		c.server.readPages.Add(numPages)
+		n, err := c.roFile.readRange(p, off)
+		if err != nil {
+			return n, err
+		}
+		c.server.readPath.Add("base_disk_cold", numPages)
+		return n, nil
+	}
+
+	defer func() {
+		c.mu.Lock()
+		for _, d := range dirty {
+			st := &c.slots[d.dirtyNum]
+			st.readers--
+			if st.readers == 0 && st.freed {
+				st.freed = false
+				c.freeSlots = append(c.freeSlots, d.dirtyNum)
+			}
+		}
+		c.mu.Unlock()
+	}()
+
+	pos := uint64(0)
+	for _, d := range dirty {
+		dirtyPageStart := uint64(d.pageNum) * pageSize
+		curOff := startOff + pos
+		if curOff < dirtyPageStart {
+			// Read the contiguous clean run preceding this dirty page.
+			runLen := dirtyPageStart - curOff
+			runPages := d.pageNum - int64(curOff/pageSize)
+			c.server.readPages.Add(runPages)
+			nr, err := c.roFile.readRange(p[pos:pos+runLen], int64(curOff))
+			if err != nil {
+				return int(pos) + nr, err
+			}
+			c.server.readPath.Add("base_disk_cold", runPages)
+			pos += runLen
+		}
+
+		// Read the dirty page directly into p from its pinned dirtyFile slot.
+		curOff = startOff + pos
+		pageOffset := curOff % pageSize
+		n := min(pageSize-pageOffset, length-pos)
+		c.server.readPages.Add(1)
+		c.server.readPath.Add("from_write", 1)
+		nr, err := c.dirtyFile.ReadAt(p[pos:pos+n], int64(d.dirtyNum)*int64(pageSize)+int64(pageOffset))
+		if err != nil {
+			return int(pos) + nr, fmt.Errorf("reading dirty page: %w", err)
+		}
+		pos += n
+	}
+
+	if pos < length {
+		// Read the trailing contiguous clean run after the last dirty page.
+		curOff := startOff + pos
+		runPages := lastPage - int64(curOff/pageSize) + 1
+		c.server.readPages.Add(runPages)
+		nr, err := c.roFile.readRange(p[pos:], int64(curOff))
+		if err != nil {
+			return int(pos) + nr, err
+		}
+		c.server.readPath.Add("base_disk_cold", runPages)
+		pos = length
 	}
 	return int(pos), nil
 }
@@ -195,6 +300,13 @@ func (c *Snapshot) WriteAt(p []byte, off int64) (int, error) {
 
 	c.server.writeBytes.Add(int64(length))
 
+	var bufp *[]byte
+	defer func() {
+		if bufp != nil {
+			c.server.pageBufPool.Put(bufp)
+		}
+	}()
+
 	offset := uint64(off)
 	pos := uint64(0)
 	for pos < length {
@@ -202,17 +314,18 @@ func (c *Snapshot) WriteAt(p []byte, off int64) (int, error) {
 		pageNum := int64(absOffset / pageSize)
 		pageOffset := absOffset % pageSize
 
-		n := pageSize - pageOffset
-		if n > length-pos {
-			n = length - pos
-		}
+		n := min(pageSize-pageOffset, length-pos)
 
-		pageData := make([]byte, pageSize)
+		var pageData []byte
 		if pageOffset == 0 && n == pageSize {
-			// Full page write.
-			copy(pageData, p[pos:pos+n])
+			// Full page writes can read directly from p without copying.
+			pageData = p[pos : pos+pageSize]
 		} else {
-			// Partial page write: read-modify-write.
+			// Partial page write requires a read-modify-write using a pooled page buffer.
+			if bufp == nil {
+				bufp = c.server.pageBufPool.Get().(*[]byte)
+			}
+			pageData = (*bufp)[:pageSize]
 			if err := c.readPageData(pageData, pageNum); err != nil {
 				return int(pos), err
 			}

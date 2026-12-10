@@ -53,6 +53,18 @@ const (
 	readFromDiskMiss                   // hash known but evicted from LRU cache, re-read from disk
 )
 
+// readRange reads len(p) bytes directly from the base image starting at byte
+// offset off, zero-filling past EOF. It is used when the server has no page
+// cache (WithMaxMem(0)).
+func (bs *baseImageState) readRange(p []byte, off int64) (int, error) {
+	nr, err := bs.base.ReadAt(p, off)
+	if err != nil && err != io.EOF {
+		return nr, err
+	}
+	clear(p[nr:])
+	return len(p), nil
+}
+
 // readPage reads page n from the backing file into buf and returns its hash
 // and how the read was served (cache hit, cold disk read, or cache miss disk read).
 // buf must be at least pageSize bytes long or readPage panics.
@@ -67,12 +79,8 @@ func (bs *baseImageState) readPage(buf []byte, n int64) (hash pageHash, result r
 	if cache == nil {
 		// No caching; read straight from the base image.
 		offset := n * int64(pageSize)
-		nr, readErr := bs.base.ReadAt(buf[:pageSize], offset)
-		if readErr != nil && readErr != io.EOF {
+		if _, readErr := bs.readRange(buf[:pageSize], offset); readErr != nil {
 			return pageHash{}, 0, readErr
-		}
-		for i := nr; i < pageSize; i++ {
-			buf[i] = 0
 		}
 		return pageHash{}, readFromDiskCold, nil
 	}
