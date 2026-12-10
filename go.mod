@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.112.0
 	github.com/aws/smithy-go v1.28.5
 	github.com/bradfitz/parentdeath v0.0.0-20260315043412-764506aeb900
-	github.com/bradfitz/qcow2 v0.0.0-20261203130050-f073e9af19a7
+	github.com/bradfitz/qcow2 v0.0.0-20261210140706-42ec55bd7e29
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/golang-jwt/jwt/v5 v5.3.1
