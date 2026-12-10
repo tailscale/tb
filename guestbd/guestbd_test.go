@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1482,5 +1483,195 @@ func TestQcow2BaseImage(t *testing.T) {
 	got = c.read(pageSize, pageSize)
 	if !bytes.Equal(got, data[pageSize:2*pageSize]) {
 		t.Fatal("unwritten page should still be original qcow2 data")
+	}
+}
+
+// countingBaseImage is a BaseImage backed by a byte slice that records every
+// ReadAt call made to it.
+type countingBaseImage struct {
+	data  []byte
+	reads atomic.Int64
+}
+
+func (c *countingBaseImage) ReadAt(p []byte, off int64) (int, error) {
+	c.reads.Add(1)
+	if off >= int64(len(c.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (c *countingBaseImage) Size() int64       { return int64(len(c.data)) }
+func (c *countingBaseImage) Close() error      { return nil }
+func (c *countingBaseImage) BaseImageKey() any { return nil }
+
+func TestUncachedReadCoalescing(t *testing.T) {
+	const pageSize = 4096
+	const imageSize = 2 << 20 // 2 MiB
+	data := make([]byte, imageSize)
+	rand.Read(data)
+
+	base := &countingBaseImage{data: data}
+	srv := NewServer(func() (BaseImage, error) { return base, nil },
+		WithPageSize(pageSize), WithMaxMem(0))
+	defer srv.Close()
+
+	snap, err := srv.NewSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	// Clean 256 KiB and 1 MiB reads must each issue a single base.ReadAt call
+	// and count the exact number of 4 KiB pages.
+	for _, readSize := range []int{256 << 10, 1 << 20} {
+		base.reads.Store(0)
+		pagesBefore := srv.readPages.Value()
+		coldBefore := srv.readPath.Get("base_disk_cold").Value()
+
+		buf := make([]byte, readSize)
+		n, err := snap.ReadAt(buf, 0)
+		if err != nil {
+			t.Fatalf("ReadAt(%d): %v", readSize, err)
+		}
+		if n != readSize {
+			t.Fatalf("ReadAt(%d): got %d bytes, want %d", readSize, n, readSize)
+		}
+		if !bytes.Equal(buf, data[:readSize]) {
+			t.Fatalf("ReadAt(%d): data mismatch", readSize)
+		}
+		if got := base.reads.Load(); got != 1 {
+			t.Fatalf("ReadAt(%d): base.ReadAt called %d times, want 1", readSize, got)
+		}
+		wantPages := int64(readSize / pageSize)
+		if got := srv.readPages.Value() - pagesBefore; got != wantPages {
+			t.Fatalf("ReadAt(%d): readPages delta = %d, want %d", readSize, got, wantPages)
+		}
+		if got := srv.readPath.Get("base_disk_cold").Value() - coldBefore; got != wantPages {
+			t.Fatalf("ReadAt(%d): base_disk_cold delta = %d, want %d", readSize, got, wantPages)
+		}
+	}
+
+	// Write a dirty page in the middle of a 256 KiB span (page 10).
+	dirtyPage := make([]byte, pageSize)
+	for i := range dirtyPage {
+		dirtyPage[i] = 0x5A
+	}
+	if _, err := snap.WriteAt(dirtyPage, 10*pageSize); err != nil {
+		t.Fatal(err)
+	}
+
+	want256 := append([]byte(nil), data[:256<<10]...)
+	copy(want256[10*pageSize:11*pageSize], dirtyPage)
+
+	base.reads.Store(0)
+	pagesBefore := srv.readPages.Value()
+	coldBefore := srv.readPath.Get("base_disk_cold").Value()
+	writeBefore := srv.readPath.Get("from_write").Value()
+
+	buf := make([]byte, 256<<10)
+	if _, err := snap.ReadAt(buf, 0); err != nil {
+		t.Fatalf("ReadAt with dirty middle page: %v", err)
+	}
+	if !bytes.Equal(buf, want256) {
+		t.Fatal("ReadAt with dirty middle page: data mismatch")
+	}
+	if got := base.reads.Load(); got != 2 {
+		t.Fatalf("ReadAt with dirty middle page: base.ReadAt called %d times, want 2", got)
+	}
+	if got := srv.readPages.Value() - pagesBefore; got != 64 {
+		t.Fatalf("readPages delta = %d, want 64", got)
+	}
+	if got := srv.readPath.Get("base_disk_cold").Value() - coldBefore; got != 63 {
+		t.Fatalf("base_disk_cold delta = %d, want 63", got)
+	}
+	if got := srv.readPath.Get("from_write").Value() - writeBefore; got != 1 {
+		t.Fatalf("from_write delta = %d, want 1", got)
+	}
+
+	// Dirty pages at start, end, and consecutive positions must also split
+	// cleanly and match the page-by-page cached path identically.
+	cachedBase := &countingBaseImage{data: data}
+	cachedSrv := NewServer(func() (BaseImage, error) { return cachedBase, nil },
+		WithPageSize(pageSize), WithMaxMem(16<<20))
+	defer cachedSrv.Close()
+	cachedSnap, err := cachedSrv.NewSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cachedSnap.Close()
+
+	// Apply identical dirty writes to both snapshots.
+	writes := []struct {
+		off int64
+		val byte
+		len int
+	}{
+		{0, 0x11, pageSize},
+		{10 * pageSize, 0x5A, pageSize},
+		{11 * pageSize, 0x6B, pageSize},
+		{15*pageSize + 123, 0x7C, 500},
+		{imageSize - pageSize, 0xEE, pageSize},
+	}
+	for _, w := range writes {
+		p := bytes.Repeat([]byte{w.val}, w.len)
+		if _, err := snap.WriteAt(p, w.off); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cachedSnap.WriteAt(p, w.off); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Test unaligned starts/ends, dirty boundaries, and EOF zero-fill against
+	// the cached page-by-page implementation.
+	reads := []struct {
+		name string
+		off  int64
+		len  int
+	}{
+		{"zero_len", 0, 0},
+		{"within_dirty_start", 100, 500},
+		{"unaligned_across_dirty_pair", 9*pageSize + 500, 4*pageSize + 200},
+		{"dirty_start_and_clean_tail", 50, 4*pageSize + 10},
+		{"clean_prefix_and_dirty_end", 12*pageSize + 100, 3*pageSize + 200},
+		{"straddle_eof_clean", imageSize - 3*pageSize + 77, 5 * pageSize},
+		{"straddle_eof_from_dirty", imageSize - pageSize + 100, 2 * pageSize},
+		{"past_eof", imageSize + 123, 2*pageSize + 77},
+	}
+	for _, rc := range reads {
+		t.Run(rc.name, func(t *testing.T) {
+			uncachedPagesBefore := srv.readPages.Value()
+			cachedPagesBefore := cachedSrv.readPages.Value()
+
+			gotBuf := make([]byte, rc.len)
+			wantBuf := make([]byte, rc.len)
+			// Pre-fill both buffers with non-zero bytes to verify EOF zero-fill.
+			for i := range gotBuf {
+				gotBuf[i] = 0xDD
+				wantBuf[i] = 0xDD
+			}
+
+			gotN, gotErr := snap.ReadAt(gotBuf, rc.off)
+			wantN, wantErr := cachedSnap.ReadAt(wantBuf, rc.off)
+			if gotErr != nil || wantErr != nil {
+				t.Fatalf("ReadAt errs: uncached=%v, cached=%v", gotErr, wantErr)
+			}
+			if gotN != wantN {
+				t.Fatalf("ReadAt n: uncached=%d, cached=%d", gotN, wantN)
+			}
+			if !bytes.Equal(gotBuf, wantBuf) {
+				t.Fatalf("ReadAt data mismatch for off=%d len=%d", rc.off, rc.len)
+			}
+			uncachedDelta := srv.readPages.Value() - uncachedPagesBefore
+			cachedDelta := cachedSrv.readPages.Value() - cachedPagesBefore
+			if uncachedDelta != cachedDelta {
+				t.Fatalf("readPages delta: uncached=%d, cached=%d", uncachedDelta, cachedDelta)
+			}
+		})
 	}
 }

@@ -696,12 +696,20 @@ func (s *Server) serveTransmission(snap *Snapshot, r io.Reader, bw *bufio.Writer
 		if err := replyErr(); err != nil {
 			return err
 		}
-		var req nbdRequest
-		if err := binary.Read(r, binary.BigEndian, &req); err != nil {
+		var hdr [28]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil
 			}
 			return fmt.Errorf("reading request: %w", err)
+		}
+		req := nbdRequest{
+			Magic:  binary.BigEndian.Uint32(hdr[0:4]),
+			Flags:  binary.BigEndian.Uint16(hdr[4:6]),
+			Type:   binary.BigEndian.Uint16(hdr[6:8]),
+			Handle: binary.BigEndian.Uint64(hdr[8:16]),
+			Offset: binary.BigEndian.Uint64(hdr[16:24]),
+			Length: binary.BigEndian.Uint32(hdr[24:28]),
 		}
 		if req.Magic != nbdRequestMagic {
 			return fmt.Errorf("bad request magic: %#x", req.Magic)
