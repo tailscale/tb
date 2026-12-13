@@ -51,7 +51,11 @@ func (n *Net) acquireUDPMapping(src netip.AddrPort) (*udpMapping, error) {
 		m.refs++
 		return m, nil
 	}
-	pc, err := n.cfg.ListenPacket(n.ctx, "udp4", ":0")
+	network := "udp4"
+	if src.Addr().Is6() {
+		network = "udp6"
+	}
+	pc, err := n.cfg.ListenPacket(n.ctx, network, ":0")
 	if err != nil {
 		return nil, err
 	}
