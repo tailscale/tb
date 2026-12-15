@@ -756,3 +756,24 @@ func TestValidateNamespace(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBlobKey(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	for _, prefix := range []string{"", "v1/"} {
+		if got, ok := ParseBlobKey(prefix, blobKey(prefix, sha)); !ok || got != sha {
+			t.Errorf("ParseBlobKey(%q, blobKey) = %q, %v; want %q, true", prefix, got, ok, sha)
+		}
+	}
+	for _, key := range []string{
+		"v1/ab/" + sha,                                 // no .lz4
+		"ab/" + sha + ".lz4",                           // no prefix
+		"v1/cd/" + sha + ".lz4",                        // wrong directory
+		"v1/AB/" + strings.ToUpper(sha) + ".lz4",       // not lowercase
+		"v1/ab/" + sha[:62] + ".lz4",                   // short
+		"v1/inventory/ci-gocached-blobs/manifest.json", // not a blob
+	} {
+		if got, ok := ParseBlobKey("v1/", key); ok {
+			t.Errorf("ParseBlobKey(v1/, %q) = %q, true; want false", key, got)
+		}
+	}
+}

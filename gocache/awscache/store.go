@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -119,7 +120,29 @@ func blobKey(prefix, sha256hex string) string {
 	return prefix + sha256hex[:2] + "/" + sha256hex + ".lz4"
 }
 
+// ParseBlobKey returns the lowercase SHA-256 hex of the blob whose S3 key is
+// key, for a [Cache] whose [Config.BlobPrefix] is prefix. It returns false if
+// key isn't the key of such a blob.
+func ParseBlobKey(prefix, key string) (sha256hex string, ok bool) {
+	rest, ok := strings.CutPrefix(key, prefix)
+	if !ok {
+		return "", false
+	}
+	dir, file, ok := strings.Cut(rest, "/")
+	if !ok {
+		return "", false
+	}
+	sha, ok := strings.CutSuffix(file, ".lz4")
+	if !ok || len(sha) != 64 || !validHex(sha) || !strings.HasPrefix(sha, dir) || len(dir) != 2 {
+		return "", false
+	}
+	return sha, true
+}
+
 // DynamoDB attribute names. Short, since they're stored in every item.
+//
+// AttrSHA256 is exported for package scrubber, which scans the table for the
+// blobs that actions refer to. Actions of inline objects don't have it.
 const (
 	attrKey        = "k"   // partition key (S)
 	attrTTL        = "ttl" // DynamoDB TTL, unix seconds (N)
@@ -129,7 +152,7 @@ const (
 	attrAccessTime = "at"  // unix seconds (N)
 	attrInline     = "i"   // whether attrData holds the object (BOOL)
 	attrData       = "d"   // inline object bytes (B); absent if empty
-	attrSHA256     = "h"   // blob SHA-256 hex (S)
+	AttrSHA256     = "h"   // blob SHA-256 hex (S); see above
 	attrStored     = "z"   // blob stored (lz4) size (N)
 )
 
@@ -248,7 +271,7 @@ func (d *dynamoStore) GetAction(ctx context.Context, key string) (_ *actionEntry
 		TTL:        it.n(attrTTL),
 		Inline:     it.bool(attrInline),
 		Data:       it.b(attrData),
-		SHA256:     it.s(attrSHA256),
+		SHA256:     it.s(AttrSHA256),
 		StoredSize: it.n(attrStored),
 	}, nil
 }
@@ -291,7 +314,7 @@ func (d *dynamoStore) PutActionIfAbsent(ctx context.Context, key string, e *acti
 			it[attrData] = &ddbtypes.AttributeValueMemberB{Value: e.Data}
 		}
 	} else {
-		it[attrSHA256] = avS(e.SHA256)
+		it[AttrSHA256] = avS(e.SHA256)
 		it[attrStored] = avN(e.StoredSize)
 	}
 	_, err := d.c.PutItem(ctx, &dynamodb.PutItemInput{
