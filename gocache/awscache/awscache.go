@@ -38,8 +38,8 @@
 //
 // GET hits bump an action's access time and TTL at most daily
 // (relatime-style, in the background), so DynamoDB TTL expires actions
-// unused for [Config.Retention]. Blobs aren't deleted by this package; a
-// separate scrubber deletes blobs no longer referenced by any action after
+// unused for [Config.Retention]. Blobs aren't deleted by this package;
+// package scrubber deletes blobs no longer referenced by any action after
 // a grace period. Blob deletion must allow for this package's in-process
 // memory of recently seen blobs, which lives as long as a [Cache]. Blob
 // servers ([Config.BlobServers]) keep blobs with no time limit, so the
@@ -982,9 +982,6 @@ func (c *Cache) warmPool(ctx context.Context, sha string) {
 }
 
 // blobKnown reports whether this process recently saw the blob sha exist.
-//
-// This relies on the scrubber only deleting blobs that no action has
-// referenced for far longer than a Cache lives.
 func (c *Cache) blobKnown(sha string) bool {
 	c.knownMu.Lock()
 	defer c.knownMu.Unlock()
