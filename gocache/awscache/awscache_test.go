@@ -56,18 +56,30 @@ func (f *fakeMeta) ActionExists(ctx context.Context, key string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.exists++
-	_, ok := f.items[key]
-	return ok, nil
+	e, ok := f.items[key]
+	return ok && !e.Dangling, nil
 }
 
 func (f *fakeMeta) PutActionIfAbsent(ctx context.Context, key string, e *actionEntry) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if _, ok := f.items[key]; ok {
+	if old, ok := f.items[key]; ok && !old.Dangling {
 		return false, nil
 	}
 	f.items[key] = *e
 	return true, nil
+}
+
+func (f *fakeMeta) MarkDangling(ctx context.Context, key, sha256 string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	e, ok := f.items[key]
+	if !ok || e.SHA256 != sha256 {
+		return nil
+	}
+	e.Dangling = true
+	f.items[key] = e
+	return nil
 }
 
 func (f *fakeMeta) BumpAccessTime(ctx context.Context, key string, now, ttl, olderThan int64) error {
@@ -501,6 +513,89 @@ func TestBadBlobs(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(c.m.danglingActions); got != 1 {
 		t.Errorf("dangling actions = %v; want 1", got)
+	}
+
+	// Only the action whose blob is missing is marked as dangling.
+	for _, id := range []string{"ffff01", "ffff02", "ffff03"} {
+		e, _ := env.meta.get(actionKey(c.globalNS, id))
+		if want := id == "ffff03"; e.Dangling != want {
+			t.Errorf("%s: dangling = %v; want %v", id, e.Dangling, want)
+		}
+	}
+}
+
+// TestDanglingRepair checks that a GET marks an action whose blob is missing
+// from S3 as dangling, and that the next PUT replaces it and uploads the
+// blob again, although the process saw the blob before.
+func TestDanglingRepair(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t)
+	c := env.newCache(nil)
+	data := randBytes(1000)
+	old := env.putBlob(c, "dada01", data)
+	env.putBlob(c, "dada02", data)
+	key := actionKey(c.globalNS, "dada01")
+
+	// The scrubber deletes the blob.
+	env.blobs.mu.Lock()
+	delete(env.blobs.blobs, blobKey("pfx/", old.SHA256))
+	env.blobs.mu.Unlock()
+
+	wantMiss := func() {
+		t.Helper()
+		if o, err := c.Get(ctx, Grant{}, "dada01"); err != nil || o != nil {
+			t.Fatalf("Get = %v, %v; want miss", o, err)
+		}
+	}
+	wantMiss()
+	if e, _ := env.meta.get(key); !e.Dangling {
+		t.Fatalf("after GET: %+v; want dangling", e)
+	}
+
+	// A GET of a dangling action is a miss without a blob fetch.
+	_, _, gets0 := env.blobs.counts()
+	wantMiss()
+	if _, _, gets1 := env.blobs.counts(); gets1 != gets0 {
+		t.Errorf("GET of a dangling action fetched the blob")
+	}
+
+	// A hit in the extra read namespace wins over a dangling global action.
+	if err := c.Put(ctx, Grant{CanWrite: true, WriteNamespace: "user"}, "dada01", "0e01", 3, strings.NewReader("abc")); err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.Get(ctx, Grant{ExtraReadNamespace: "user"}, "dada01")
+	if err != nil || o == nil || o.OutputID != "0e01" {
+		t.Fatalf("Get with extra namespace = %+v, %v; want output 0e01", o, err)
+	}
+	o.Close()
+
+	// The next PUT replaces the dangling action, and uploads the blob.
+	puts0, _, _ := env.blobs.counts()
+	if err := c.Put(ctx, writeGlobal, "dada01", "0d01", int64(len(data)), bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if puts1, _, _ := env.blobs.counts(); puts1 != puts0+1 {
+		t.Errorf("repair: blob puts %d->%d; want one upload", puts0, puts1)
+	}
+	o, err = c.Get(ctx, Grant{}, "dada01")
+	if err != nil || o == nil || o.OutputID != "0d01" {
+		t.Fatalf("Get after repair = %+v, %v; want output 0d01", o, err)
+	}
+	r, _, err := o.Open(FormatUncompressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("read after repair: %d bytes, %v; want %d bytes", len(got), err, len(data))
+	}
+	o.Close()
+
+	// The action exists again, so the next PUT is a duplicate.
+	if err := c.Put(ctx, writeGlobal, "dada01", "0d02", int64(len(data)), bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := env.meta.get(key); e.OutputID != "0d01" || e.Dangling {
+		t.Errorf("after a second PUT: %+v; want output 0d01, not dangling", e)
 	}
 }
 

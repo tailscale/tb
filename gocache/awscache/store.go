@@ -45,6 +45,11 @@ type actionEntry struct {
 	// client), and StoredSize is the size of the lz4-compressed blob.
 	SHA256     string
 	StoredSize int64
+
+	// Dangling is whether a GET found the action's blob missing from S3
+	// (see [metaStore.MarkDangling]). A dangling action is a miss, and a
+	// PUT can replace it.
+	Dangling bool
 }
 
 // metaStore is the durable metadata store shared by every client. In
@@ -53,16 +58,23 @@ type actionEntry struct {
 // Keys are opaque strings built by [actionKey].
 type metaStore interface {
 	// GetAction returns the action stored at key, or (nil, nil) if there
-	// is none.
+	// is none. The action can be dangling.
 	GetAction(ctx context.Context, key string) (*actionEntry, error)
 
-	// ActionExists reports whether an action is stored at key. It's
-	// cheaper than GetAction, as it doesn't fetch inline data.
+	// ActionExists reports whether an action that is not dangling is
+	// stored at key. It's cheaper than GetAction, as it doesn't fetch
+	// inline data.
 	ActionExists(ctx context.Context, key string) (bool, error)
 
-	// PutActionIfAbsent stores e at key unless an action already exists
-	// there, reporting whether it stored it. The first PUT wins.
+	// PutActionIfAbsent stores e at key unless an action that is not
+	// dangling already exists there, reporting whether it stored it. The
+	// first PUT wins, but a PUT replaces a dangling action.
 	PutActionIfAbsent(ctx context.Context, key string, e *actionEntry) (created bool, err error)
+
+	// MarkDangling marks the action at key as dangling, if it exists and
+	// refers to the blob sha256. It's not an error if the condition
+	// doesn't hold.
+	MarkDangling(ctx context.Context, key, sha256 string) error
 
 	// BumpAccessTime sets the access time of the action at key to now and
 	// its TTL to ttl if it exists and its access time is before olderThan.
@@ -154,6 +166,7 @@ const (
 	attrData       = "d"   // inline object bytes (B); absent if empty
 	AttrSHA256     = "h"   // blob SHA-256 hex (S); see above
 	attrStored     = "z"   // blob stored (lz4) size (N)
+	attrDangling   = "dg"  // the blob is missing from S3 (BOOL); absent if not
 )
 
 // dynamoStore is a [metaStore] backed by a single DynamoDB table whose
@@ -273,6 +286,7 @@ func (d *dynamoStore) GetAction(ctx context.Context, key string) (_ *actionEntry
 		Data:       it.b(attrData),
 		SHA256:     it.s(AttrSHA256),
 		StoredSize: it.n(attrStored),
+		Dangling:   it.bool(attrDangling),
 	}, nil
 }
 
@@ -281,19 +295,23 @@ func (d *dynamoStore) ActionExists(ctx context.Context, key string) (_ bool, ret
 	result := "ok"
 	defer func() { d.m.observeOp("dynamodb", "ActionExists", cmpResult(result, retErr), start) }()
 	out, err := d.c.GetItem(ctx, &dynamodb.GetItemInput{
-		TableName:                &d.table,
-		Key:                      keyOf(key),
-		ConsistentRead:           aws.Bool(d.consistentReads),
-		ProjectionExpression:     aws.String("#k"),
-		ExpressionAttributeNames: map[string]string{"#k": attrKey},
+		TableName:            &d.table,
+		Key:                  keyOf(key),
+		ConsistentRead:       aws.Bool(d.consistentReads),
+		ProjectionExpression: aws.String("#k, #dg"),
+		ExpressionAttributeNames: map[string]string{
+			"#k":  attrKey,
+			"#dg": attrDangling,
+		},
 	})
 	if err != nil {
 		return false, err
 	}
-	if out.Item == nil {
+	if out.Item == nil || item(out.Item).bool(attrDangling) {
 		result = "miss"
+		return false, nil
 	}
-	return out.Item != nil, nil
+	return true, nil
 }
 
 func (d *dynamoStore) PutActionIfAbsent(ctx context.Context, key string, e *actionEntry) (created bool, retErr error) {
@@ -318,10 +336,18 @@ func (d *dynamoStore) PutActionIfAbsent(ctx context.Context, key string, e *acti
 		it[attrStored] = avN(e.StoredSize)
 	}
 	_, err := d.c.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName:                &d.table,
-		Item:                     it,
-		ConditionExpression:      aws.String("attribute_not_exists(#k)"),
-		ExpressionAttributeNames: map[string]string{"#k": attrKey},
+		TableName: &d.table,
+		Item:      it,
+		// The new item has no dangling attribute, so of the PUTs racing to
+		// replace a dangling action, only the first wins.
+		ConditionExpression: aws.String("attribute_not_exists(#k) OR #dg = :true"),
+		ExpressionAttributeNames: map[string]string{
+			"#k":  attrKey,
+			"#dg": attrDangling,
+		},
+		ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{
+			":true": avBool(true),
+		},
 	})
 	if isConditionFailed(err) {
 		result = "cond"
@@ -331,6 +357,33 @@ func (d *dynamoStore) PutActionIfAbsent(ctx context.Context, key string, e *acti
 		return false, err
 	}
 	return true, nil
+}
+
+func (d *dynamoStore) MarkDangling(ctx context.Context, key, sha256 string) (retErr error) {
+	start := time.Now()
+	result := "ok"
+	defer func() { d.m.observeOp("dynamodb", "MarkDangling", cmpResult(result, retErr), start) }()
+	_, err := d.c.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:        &d.table,
+		Key:              keyOf(key),
+		UpdateExpression: aws.String("SET #dg = :true"),
+		// The condition fails if the item doesn't exist, so this never
+		// creates one, or if a PUT replaced it with other content.
+		ConditionExpression: aws.String("#h = :h"),
+		ExpressionAttributeNames: map[string]string{
+			"#dg": attrDangling,
+			"#h":  AttrSHA256,
+		},
+		ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{
+			":true": avBool(true),
+			":h":    avS(sha256),
+		},
+	})
+	if isConditionFailed(err) {
+		result = "cond"
+		return nil
+	}
+	return err
 }
 
 func (d *dynamoStore) BumpAccessTime(ctx context.Context, key string, now, ttl, olderThan int64) (retErr error) {

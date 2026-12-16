@@ -42,8 +42,13 @@
 // package scrubber deletes blobs no longer referenced by any action after
 // a grace period. Blob deletion must allow for this package's in-process
 // memory of recently seen blobs, which lives as long as a [Cache]. Blob
-// servers ([Config.BlobServers]) keep blobs with no time limit, so the
-// scrubber must tell them to evict the blobs that it deletes.
+// servers ([Config.BlobServers]) keep blobs with no time limit.
+//
+// A race with the scrubber can make an action dangle: it refers to a blob
+// that S3 doesn't have. A GET that finds this marks the action as dangling.
+// GETs of a dangling action are misses, and the next PUT of the action
+// replaces it, and uploads the blob again. So a dangling action costs about
+// one miss.
 //
 // See ci/doc/aws-native-gocached.md in Tailscale's corp repo for the design.
 package awscache
@@ -663,11 +668,11 @@ func (c *Cache) get(ctx context.Context, g Grant, actionID string) (_ *Object, b
 
 // lookupAction finds actionID in the global namespace or, failing that, g's
 // extra read namespace, querying both concurrently. It returns the key of
-// the hit, or a nil entry on a miss.
+// the hit, or a nil entry on a miss. Dangling actions are misses.
 func (c *Cache) lookupAction(ctx context.Context, g Grant, actionID string) (key string, e *actionEntry, err error) {
 	globalKey := actionKey(c.globalNS, actionID)
 	if g.ExtraReadNamespace == GlobalNamespace {
-		e, err := c.meta.GetAction(ctx, globalKey)
+		e, err := c.getAction(ctx, globalKey)
 		return globalKey, e, err
 	}
 	extraKey := actionKey(c.storageNS(g.ExtraReadNamespace), actionID)
@@ -677,9 +682,9 @@ func (c *Cache) lookupAction(ctx context.Context, g Grant, actionID string) (key
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		extra, extraErr = c.meta.GetAction(ctx, extraKey)
+		extra, extraErr = c.getAction(ctx, extraKey)
 	}()
-	global, globalErr := c.meta.GetAction(ctx, globalKey)
+	global, globalErr := c.getAction(ctx, globalKey)
 	<-done
 
 	// Prefer global, as gocached does, so the shared entry's access time is
@@ -692,6 +697,16 @@ func (c *Cache) lookupAction(ctx context.Context, g Grant, actionID string) (key
 	default:
 		return "", nil, errors.Join(globalErr, extraErr)
 	}
+}
+
+// getAction returns the action at key, or (nil, nil) if there is none or
+// it is dangling.
+func (c *Cache) getAction(ctx context.Context, key string) (*actionEntry, error) {
+	e, err := c.meta.GetAction(ctx, key)
+	if err != nil || e == nil || e.Dangling {
+		return nil, err
+	}
+	return e, nil
 }
 
 // fetchBlob opens the blob of the non-inline action e (at key), returning
@@ -761,15 +776,20 @@ func (c *Cache) fetchBlobFromPool(ctx context.Context, e *actionEntry) (io.ReadC
 func (c *Cache) fetchBlobFromS3(ctx context.Context, key string, e *actionEntry) (io.ReadCloser, error) {
 	rc, size, err := c.s3blobs.Get(ctx, e.SHA256)
 	if errors.Is(err, ErrBlobNotFound) {
-		// PUT writes the blob before the action, so this means the
-		// scrubber deleted the blob after this action's last use. Treat it
-		// as a miss; the next PUT of the action can't repair it (the first
-		// PUT wins), but the item expires.
-		//
-		// TODO(bradfitz): delete the dangling action item, so the next PUT
-		// repairs it, once the scrubber exists and its races are clear.
-		c.logf("awscache: GET %s: blob %s missing", key, e.SHA256)
+		// PUT writes the blob before the action, so this means the scrubber
+		// deleted the blob. Treat it as a miss, and best-effort mark the
+		// action as dangling so that the next PUT replaces it. We allow a
+		// write inline with the GET on the assumption that a) it's rare for
+		// the scrubber to lose a race and create dangling actions, and b) the
+		// DynamoDB write is still fast compared to an S3 read.
+		c.logf("awscache: GET %s: blob %s missing; marking the action as dangling", key, e.SHA256)
 		c.m.danglingActions.Inc()
+		// The PUT that follows the miss usually comes from this process.
+		// It must upload the blob again, not skip it as known.
+		c.forgetBlob(e.SHA256)
+		if err := c.meta.MarkDangling(ctx, key, e.SHA256); err != nil {
+			c.logf("awscache: GET %s: marking the action as dangling: %v", key, err)
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -992,6 +1012,14 @@ func (c *Cache) noteBlobKnown(sha string) {
 	c.knownMu.Lock()
 	defer c.knownMu.Unlock()
 	c.knownBlobs.Set(sha, true)
+}
+
+// forgetBlob removes the blob sha from this process's memory of the blobs
+// that exist, because S3 doesn't have it.
+func (c *Cache) forgetBlob(sha string) {
+	c.knownMu.Lock()
+	defer c.knownMu.Unlock()
+	c.knownBlobs.Delete(sha)
 }
 
 func logPrintf(format string, args ...any) { log.Printf(format, args...) }
