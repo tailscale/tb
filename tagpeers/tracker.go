@@ -87,28 +87,28 @@ func nodeFromStatus(ps *ipnstate.PeerStatus) Node {
 	return n
 }
 
-// nodeFromNetmap converts a netmap node. Online is unknown for some nodes
-// (nil); prev supplies the value to keep in that case, defaulting to true.
-func nodeFromNetmap(tn *tailcfg.Node, prev *Node) Node {
+// nodeFromNetmap converts a netmap node view into a tracker record.
+// If the view omits Online, keep the previous value or default to true.
+func nodeFromNetmap(tn tailcfg.NodeView, prev *Node) Node {
 	n := Node{
-		ID:       tn.ID,
-		StableID: tn.StableID,
-		DNSName:  tn.Name,
-		Tags:     slices.Clone(tn.Tags),
+		ID:       tn.ID(),
+		StableID: tn.StableID(),
+		DNSName:  tn.Name(),
+		Tags:     tn.Tags().AsSlice(),
 		Online:   true,
 	}
-	if tn.Hostinfo.Valid() && tn.Hostinfo.Hostname() != "" {
-		n.Hostname = tn.Hostinfo.Hostname()
-	} else if i := strings.IndexByte(tn.Name, '.'); i > 0 {
-		n.Hostname = tn.Name[:i]
+	if hi := tn.Hostinfo(); hi.Valid() && hi.Hostname() != "" {
+		n.Hostname = hi.Hostname()
+	} else if i := strings.IndexByte(n.DNSName, '.'); i > 0 {
+		n.Hostname = n.DNSName[:i]
 	} else {
-		n.Hostname = tn.Name
+		n.Hostname = n.DNSName
 	}
-	for _, pfx := range tn.Addresses {
+	for _, pfx := range tn.Addresses().All() {
 		n.Addrs = append(n.Addrs, pfx.Addr())
 	}
-	if tn.Online != nil {
-		n.Online = *tn.Online
+	if online, ok := tn.Online().GetOk(); ok {
+		n.Online = online
 	} else if prev != nil {
 		n.Online = prev.Online
 	}
@@ -421,14 +421,15 @@ func (t *Tracker) mergeNotify(n *ipn.Notify) (changed bool) {
 		if t.haveSelf {
 			prev = &t.self
 		}
-		self := nodeFromNetmap(n.SelfChange, prev)
+		self := nodeFromNetmap(n.SelfChange.View(), prev)
 		if !t.haveSelf || !self.equal(t.self) {
 			t.self, t.haveSelf = self, true
 			changed = true
 		}
 	}
 	for _, tn := range n.PeersChanged {
-		old, had := t.nodes[tn.ID]
+		id := tn.ID()
+		old, had := t.nodes[id]
 		var prev *Node
 		if had {
 			prev = &old
@@ -437,7 +438,7 @@ func (t *Tracker) mergeNotify(n *ipn.Notify) (changed bool) {
 		if !slices.Contains(node.Tags, t.cfg.Tag) {
 			if had {
 				t.logf("tagpeers: %s (%v) no longer carries %s", old.Hostname, old.Addrs, t.cfg.Tag)
-				delete(t.nodes, tn.ID)
+				delete(t.nodes, id)
 				changed = true
 			}
 			continue
@@ -446,7 +447,7 @@ func (t *Tracker) mergeNotify(n *ipn.Notify) (changed bool) {
 			t.logf("tagpeers: %s (%v) carries %s", node.Hostname, node.Addrs, t.cfg.Tag)
 		}
 		if !had || !old.equal(node) {
-			t.nodes[tn.ID] = node
+			t.nodes[id] = node
 			changed = true
 		}
 	}
