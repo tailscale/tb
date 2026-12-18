@@ -217,7 +217,8 @@ type Server struct {
 	fetching map[string]*fill         // objects with a Fetch in progress, by fileKey
 	queue    *list.List               // SHAs of blobs that wait for a fill, oldest at the front
 	queued   map[string]bool          // SHAs in queue
-	usage    int64
+	usage    int64                    // bytes of the files in ll
+	objUsage map[string]*ObjectUsage  // objects in ll, by type (see ObjectType)
 	reserved int64
 }
 
@@ -264,6 +265,7 @@ func New(ctx context.Context, bucket, dir string, maxBytes int64, opts ...Option
 		ents:      make(map[string]*list.Element),
 		filling:   make(map[string]*fill),
 		fetching:  make(map[string]*fill),
+		objUsage:  make(map[string]*ObjectUsage),
 		queue:     list.New(),
 		queued:    make(map[string]bool),
 	}
@@ -318,8 +320,7 @@ func (s *Server) load() {
 	slices.SortFunc(blobs, func(a, b *blobFile) int { return a.used.Compare(b.used) })
 	s.mu.Lock()
 	for _, bf := range blobs {
-		s.ents[bf.key] = s.ll.PushFront(bf)
-		s.usage += bf.size
+		s.pushLocked(bf)
 	}
 	s.mu.Unlock()
 	s.evict()
@@ -432,9 +433,7 @@ func (s *Server) cachedLocked(key string) bool {
 	// The file is in the list, but isn't on disk. This occurs if an
 	// eviction of an earlier copy removes the file after a new fill writes
 	// it. Remove it from the list, so that this fill can store it again.
-	s.ll.Remove(e)
-	delete(s.ents, key)
-	s.usage -= e.Value.(*blobFile).size
+	s.removeLocked(e)
 	return false
 }
 
@@ -510,12 +509,60 @@ func (s *Server) commit(key string, size int64, ok bool) {
 	if !ok {
 		return
 	}
-	s.ents[key] = s.ll.PushFront(&blobFile{
+	s.pushLocked(&blobFile{
 		key:  key,
 		size: size,
 		used: time.Now(),
 	})
-	s.usage += size
+}
+
+// ObjectType returns the type of the object name of [Server.Fetch]: its
+// first path element, such as "img" for "img/a/b", or "" if name has no
+// slash.
+func ObjectType(name string) string {
+	typ, _, ok := strings.Cut(name, "/")
+	if !ok {
+		return ""
+	}
+	return typ
+}
+
+// objectUsageLocked returns the usage of the type of the object of key, a
+// fileKey, or nil if key is of a blob. s.mu must be held.
+func (s *Server) objectUsageLocked(key string) *ObjectUsage {
+	name, ok := strings.CutPrefix(key, objDir+"/")
+	if !ok {
+		return nil
+	}
+	typ := ObjectType(name)
+	u, ok := s.objUsage[typ]
+	if !ok {
+		u = new(ObjectUsage)
+		s.objUsage[typ] = u
+	}
+	return u
+}
+
+// pushLocked adds bf to the front of the LRU list. s.mu must be held.
+func (s *Server) pushLocked(bf *blobFile) {
+	s.ents[bf.key] = s.ll.PushFront(bf)
+	s.usage += bf.size
+	if u := s.objectUsageLocked(bf.key); u != nil {
+		u.Count++
+		u.Bytes += bf.size
+	}
+}
+
+// removeLocked removes e from the LRU list. s.mu must be held.
+func (s *Server) removeLocked(e *list.Element) {
+	bf := e.Value.(*blobFile)
+	s.ll.Remove(e)
+	delete(s.ents, bf.key)
+	s.usage -= bf.size
+	if u := s.objectUsageLocked(bf.key); u != nil {
+		u.Count--
+		u.Bytes -= bf.size
+	}
 }
 
 func (s *Server) evict() {
@@ -528,9 +575,7 @@ func (s *Server) evict() {
 			break
 		}
 		bf := e.Value.(*blobFile)
-		s.ll.Remove(e)
-		delete(s.ents, bf.key)
-		s.usage -= bf.size
+		s.removeLocked(e)
 		victims = append(victims, bf.key)
 		s.m.evictions.Observe(now.Sub(bf.used).Seconds())
 	}
@@ -777,6 +822,9 @@ const maxFetchTries = 3
 // isn't on disk, Fetch first gets it with get and stores it. Concurrent
 // Fetches of an object call get once.
 //
+// The first path element of name is the object's type (see [ObjectType]),
+// by which [Server.Usage] breaks down the objects' disk usage.
+//
 // The object shares the Server's size limit and least-recently-used eviction
 // with its blobs. An object must not change: the Server keeps it until
 // eviction.
@@ -864,6 +912,42 @@ func (s *Server) runFetch(key string, f *fill, get FetchFunc) {
 	s.mu.Unlock()
 	f.err = err
 	close(f.done)
+}
+
+// Usage is a snapshot of the files of a [Server] on disk.
+type Usage struct {
+	Blobs     int   // number of blobs
+	BlobBytes int64 // bytes of blobs
+
+	// Objects is the usage of the objects of [Server.Fetch], by type (see
+	// [ObjectType]). A type stays in it at zero after its last object is
+	// evicted.
+	Objects map[string]ObjectUsage
+}
+
+// ObjectUsage is the usage of the objects of one type.
+type ObjectUsage struct {
+	Count int   // number of objects
+	Bytes int64 // bytes of objects
+}
+
+// Usage returns how many blobs and objects of each type the Server has on
+// disk, and their sizes. It counts none until the Server has found the files
+// that an earlier Server left on disk.
+func (s *Server) Usage() Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u := Usage{
+		Blobs:     len(s.ents),
+		BlobBytes: s.usage,
+		Objects:   make(map[string]ObjectUsage, len(s.objUsage)),
+	}
+	for typ, ou := range s.objUsage {
+		u.Objects[typ] = *ou
+		u.Blobs -= ou.Count
+		u.BlobBytes -= ou.Bytes
+	}
+	return u
 }
 
 // Collectors returns the Prometheus metrics of the Server, for the caller to
