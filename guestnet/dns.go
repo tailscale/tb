@@ -295,10 +295,12 @@ func truncateUDP(query, resp []byte) []byte {
 	return out
 }
 
-// StaticResolver answers every A query with a fixed address and everything
-// else with NXDOMAIN. It exists for tests and for air-gapped experiments.
+// StaticResolver answers every A query with Addr (when IPv4) and every AAAA
+// query with Addr6 (or Addr when IPv6), and everything else with NXDOMAIN. It
+// exists for tests and for air-gapped experiments.
 type StaticResolver struct {
-	Addr netip.Addr
+	Addr  netip.Addr
+	Addr6 netip.Addr
 }
 
 // Exchange implements Resolver.
@@ -321,14 +323,26 @@ func (r StaticResolver) Exchange(ctx context.Context, query []byte) ([]byte, str
 	if err := b.Question(q); err != nil {
 		return nil, "", err
 	}
-	if q.Type == dnsmessage.TypeA && r.Addr.Is4() {
+	switch {
+	case q.Type == dnsmessage.TypeA && r.Addr.Is4():
 		if err := b.StartAnswers(); err != nil {
 			return nil, "", err
 		}
 		if err := b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: r.Addr.As4()}); err != nil {
 			return nil, "", err
 		}
-	} else {
+	case q.Type == dnsmessage.TypeAAAA && (r.Addr6.Is6() || r.Addr.Is6()):
+		a6 := r.Addr6
+		if !a6.Is6() {
+			a6 = r.Addr
+		}
+		if err := b.StartAnswers(); err != nil {
+			return nil, "", err
+		}
+		if err := b.AAAAResource(dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AAAAResource{AAAA: a6.As16()}); err != nil {
+			return nil, "", err
+		}
+	default:
 		rh.RCode = dnsmessage.RCodeNameError
 	}
 	out, err := b.Finish()

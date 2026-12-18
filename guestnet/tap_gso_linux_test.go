@@ -61,7 +61,7 @@ func newVMMTAP(t *testing.T, offload bool) (*vmmLink, string) {
 	f := os.NewFile(uintptr(fd), "tun:"+name)
 	t.Cleanup(func() { f.Close() }) // a non-persistent TAP goes away with its fd
 	if offload {
-		if err := unix.IoctlSetInt(fd, unix.TUNSETOFFLOAD, unix.TUN_F_CSUM|unix.TUN_F_TSO4); err != nil {
+		if err := unix.IoctlSetInt(fd, unix.TUNSETOFFLOAD, unix.TUN_F_CSUM|unix.TUN_F_TSO4|unix.TUN_F_TSO6); err != nil {
 			t.Fatalf("TUNSETOFFLOAD: %v", err)
 		}
 	}
@@ -150,6 +150,7 @@ func TestTAPLinkGSO(t *testing.T) {
 	const size = 64 << 20
 	for _, tt := range []struct {
 		name    string
+		ipv6    bool
 		offload bool
 		netem   string // tc netem arguments, if any
 		wantGSO bool
@@ -162,6 +163,8 @@ func TestTAPLinkGSO(t *testing.T) {
 		{name: "tso", offload: true, wantGSO: true, wantLarge: true},
 		{name: "no-offload", offload: false},
 		{name: "tso-loss", offload: true, netem: "loss 1%", wantGSO: true},
+		{name: "tso-v6", ipv6: true, offload: true, wantGSO: true, wantLarge: true},
+		{name: "no-offload-v6", ipv6: true, offload: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			vmm, tap := newVMMTAP(t, tt.offload)
@@ -202,12 +205,19 @@ func TestTAPLinkGSO(t *testing.T) {
 			}
 			defer n.Close()
 			g := guestnettest.New(t, vmm, guestnettest.Config{
-				IP:      n.GuestIP(),
-				Subnet:  DefaultSubnet,
-				Gateway: n.GatewayIP(),
-				MAC:     DefaultGuestMAC,
+				IP:       n.GuestIP(),
+				Subnet:   DefaultSubnet,
+				Gateway:  n.GatewayIP(),
+				IP6:      n.GuestIP6(),
+				Subnet6:  n.Subnet6(),
+				Gateway6: n.GatewayLinkLocal(),
+				MAC:      DefaultGuestMAC,
 			})
-			c, err := g.DialTCP(testContext(t), netip.MustParseAddrPort("198.51.100.1:80"))
+			dst := netip.MustParseAddrPort("198.51.100.1:80")
+			if tt.ipv6 {
+				dst = netip.MustParseAddrPort("[2001:db8::1]:80")
+			}
+			c, err := g.DialTCP(testContext(t), dst)
 			if err != nil {
 				t.Fatal(err)
 			}

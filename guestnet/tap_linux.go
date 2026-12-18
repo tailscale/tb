@@ -31,8 +31,12 @@ const virtioNetHdrLen = 10
 const virtioNetHdrFNeedsCsum = 1
 
 // virtioNetHdrGSOTCPv4 is VIRTIO_NET_HDR_GSO_TCPV4: segment the frame into
-// TCP segments of gso_size payload bytes. VIRTIO_NET_HDR_GSO_NONE is 0.
+// IPv4 TCP segments of gso_size payload bytes. VIRTIO_NET_HDR_GSO_NONE is 0.
 const virtioNetHdrGSOTCPv4 = 1
+
+// virtioNetHdrGSOTCPv6 is VIRTIO_NET_HDR_GSO_TCPV6: segment the frame into
+// IPv6 TCP segments of gso_size payload bytes.
+const virtioNetHdrGSOTCPv6 = 4
 
 // TAPLink is a [FrameLink] over the host side of a Linux TAP device whose
 // other side belongs to a VMM that opens the TAP by name, such as Firecracker,
@@ -319,11 +323,15 @@ func (tl *TAPLink) writeGSOFrame(frame []byte, gso stack.GSO) error {
 // with GSO metadata gso.
 func vnetHdrForGSO(frame []byte, gso stack.GSO) ([virtioNetHdrLen]byte, error) {
 	var hdr [virtioNetHdrLen]byte
+	var gsoType byte
 	switch gso.Type {
 	case stack.GSONone:
 		// The checksum is complete.
 		return hdr, nil
 	case stack.GSOTCPv4:
+		gsoType = virtioNetHdrGSOTCPv4
+	case stack.GSOTCPv6:
+		gsoType = virtioNetHdrGSOTCPv6
 	default:
 		return hdr, fmt.Errorf("guestnet: unsupported GSO type %v", gso.Type)
 	}
@@ -346,7 +354,7 @@ func vnetHdrForGSO(frame []byte, gso stack.GSO) ([virtioNetHdrLen]byte, error) {
 	// send a GSO type with MSS 0 before the handshake completes (see
 	// tailscale/corp#47917); such a segment is never segmented.
 	if payload := len(frame) - l4 - tcpHdrLen; gso.MSS != 0 && payload > int(gso.MSS) {
-		hdr[1] = virtioNetHdrGSOTCPv4
+		hdr[1] = gsoType
 		binary.LittleEndian.PutUint16(hdr[2:4], uint16(l4+tcpHdrLen)) // hdr_len
 		binary.LittleEndian.PutUint16(hdr[4:6], gso.MSS)              // gso_size
 	}

@@ -279,6 +279,16 @@ func TestVnetHdrForGSO(t *testing.T) {
 		})
 		return f
 	}
+	// tcpFrame6 returns an Ethernet/IPv6/TCP frame with a 32-byte TCP header
+	// and payload bytes of payload.
+	tcpFrame6 := func(payload int) []byte {
+		const tcpHdrLen = header.TCPMinimumSize + 12
+		f := make([]byte, header.EthernetMinimumSize+header.IPv6MinimumSize+tcpHdrLen+payload)
+		header.TCP(f[header.EthernetMinimumSize+header.IPv6MinimumSize:]).Encode(&header.TCPFields{
+			DataOffset: tcpHdrLen,
+		})
+		return f
+	}
 	gso := func(mss uint16) stack.GSO {
 		return stack.GSO{
 			Type:       stack.GSOTCPv4,
@@ -286,6 +296,15 @@ func TestVnetHdrForGSO(t *testing.T) {
 			CsumOffset: header.TCPChecksumOffset,
 			MSS:        mss,
 			L3HdrLen:   header.IPv4MinimumSize,
+		}
+	}
+	gso6 := func(mss uint16) stack.GSO {
+		return stack.GSO{
+			Type:       stack.GSOTCPv6,
+			NeedsCsum:  true,
+			CsumOffset: header.TCPChecksumOffset,
+			MSS:        mss,
+			L3HdrLen:   header.IPv6MinimumSize,
 		}
 	}
 	// want holds the virtio_net_hdr fields.
@@ -300,6 +319,15 @@ func TestVnetHdrForGSO(t *testing.T) {
 		hdrLen:    66,
 		gsoSize:   1448,
 		csumStart: 34,
+		csumOff:   16,
+	}
+	partial6 := want{flags: virtioNetHdrFNeedsCsum, csumStart: 54, csumOff: 16}
+	segmented6 := want{
+		flags:     virtioNetHdrFNeedsCsum,
+		gsoType:   virtioNetHdrGSOTCPv6,
+		hdrLen:    86,
+		gsoSize:   1428,
+		csumStart: 54,
 		csumOff:   16,
 	}
 	tests := []struct {
@@ -318,7 +346,11 @@ func TestVnetHdrForGSO(t *testing.T) {
 		// completes.
 		{name: "mss-0", frame: tcpFrame(0), gso: gso(0), want: partial},
 		{name: "short", frame: make([]byte, 40), gso: gso(1448), wantErr: true},
-		{name: "ipv6", frame: tcpFrame(100), gso: stack.GSO{Type: stack.GSOTCPv6}, wantErr: true},
+		{name: "ipv6-ack", frame: tcpFrame6(0), gso: gso6(1428), want: partial6},
+		{name: "ipv6-one-segment", frame: tcpFrame6(1428), gso: gso6(1428), want: partial6},
+		{name: "ipv6-two-segments", frame: tcpFrame6(1429), gso: gso6(1428), want: segmented6},
+		{name: "ipv6-large", frame: tcpFrame6(65000), gso: gso6(1428), want: segmented6},
+		{name: "unsupported", frame: tcpFrame(100), gso: stack.GSO{Type: stack.GSOGvisor}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
