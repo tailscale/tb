@@ -191,7 +191,7 @@ func (f *Tailscaled) ChangeNode(d Node) {
 	}
 	f.status.Peer[key.NewNode().Public()] = d.peerStatus()
 	f.mu.Unlock()
-	f.Notify(ipn.Notify{PeersChanged: []*tailcfg.Node{d.netmapNode()}})
+	f.Notify(ipn.Notify{PeersChanged: []tailcfg.NodeView{d.netmapNode().View()}})
 }
 
 // RemoveNode announces that node id left the tailnet.
