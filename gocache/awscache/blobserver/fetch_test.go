@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,22 +165,29 @@ func TestFetchSharesLRU(t *testing.T) {
 
 		var n atomic.Int32
 		obj := randBytes(int(b.size()))
-		readFetch(t, s, "a", fetchFunc(obj, &n, nil))
-		readFetch(t, s, "b", fetchFunc(obj, &n, nil))
+		readFetch(t, s, "img/a", fetchFunc(obj, &n, nil))
+		readFetch(t, s, "img/b", fetchFunc(obj, &n, nil))
 		if _, err := os.Stat(s.path(b.sha)); err != nil {
 			t.Fatalf("blob evicted too early: %v", err)
 		}
+		checkUsage(t, s, Usage{Blobs: 1, BlobBytes: b.size(), Objects: map[string]ObjectUsage{
+			"img": {2, 2 * b.size()},
+		}})
 		// The blob is the least recently used, so it goes first.
-		readFetch(t, s, "c", fetchFunc(obj, &n, nil))
+		readFetch(t, s, "foo/c", fetchFunc(obj, &n, nil))
 		if _, err := os.Stat(s.path(b.sha)); !os.IsNotExist(err) {
 			t.Errorf("blob not evicted: %v", err)
 		}
-		// Then the object "a".
+		checkUsage(t, s, Usage{Objects: map[string]ObjectUsage{
+			"img": {2, 2 * b.size()},
+			"foo": {1, b.size()},
+		}})
+		// Then the object "img/a".
 		if code, _ := getBlob(s, b.sha); code != 404 {
 			t.Fatalf("GET of evicted blob = %d; want 404", code)
 		}
 		synctest.Wait()
-		if _, err := os.Stat(s.path(objDir + "/a")); !os.IsNotExist(err) {
+		if _, err := os.Stat(s.path(objDir + "/img/a")); !os.IsNotExist(err) {
 			t.Errorf("object a not evicted: %v", err)
 		}
 
@@ -192,8 +200,12 @@ func TestFetchSharesLRU(t *testing.T) {
 		if got := len(s2.ents); got != 3 {
 			t.Errorf("new Server found %d files; want 3", got)
 		}
+		checkUsage(t, s2, Usage{Blobs: 1, BlobBytes: b.size(), Objects: map[string]ObjectUsage{
+			"img": {1, b.size()},
+			"foo": {1, b.size()},
+		}})
 		before := n.Load()
-		readFetch(t, s2, "b", fetchFunc(obj, &n, nil))
+		readFetch(t, s2, "img/b", fetchFunc(obj, &n, nil))
 		if n.Load() != before {
 			t.Error("new Server fetched an object on disk")
 		}
@@ -201,4 +213,23 @@ func TestFetchSharesLRU(t *testing.T) {
 			t.Errorf("GET of blob on disk = %d; want 200", code)
 		}
 	})
+}
+
+func checkUsage(t *testing.T, s *Server, want Usage) {
+	t.Helper()
+	if got := s.Usage(); !reflect.DeepEqual(got, want) {
+		t.Errorf("Usage() = %+v; want %+v", got, want)
+	}
+}
+
+func TestObjectType(t *testing.T) {
+	for name, want := range map[string]string{
+		"img/a/b": "img",
+		"img/a":   "img",
+		"a":       "",
+	} {
+		if got := ObjectType(name); got != want {
+			t.Errorf("ObjectType(%q) = %q; want %q", name, got, want)
+		}
+	}
 }
